@@ -1,0 +1,937 @@
+use serde_json::{json, Value};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const BIN: &str = env!("CARGO_BIN_EXE_skill-loadout");
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn loadout(repo: &Path, args: &[&str]) -> Out {
+    loadout_stdin(repo, args, None)
+}
+
+fn loadout_stdin(repo: &Path, args: &[&str], stdin: Option<&str>) -> Out {
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--repo")
+        .arg(repo)
+        .args(args)
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if stdin.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn().expect("spawn skill-loadout");
+    if let Some(text) = stdin {
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(text.as_bytes())
+            .expect("write stdin");
+    }
+    let out = child.wait_with_output().expect("wait for skill-loadout");
+    Out {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+fn doc(out: &Out) -> Value {
+    serde_json::from_str(&out.stdout)
+        .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {}", out.stdout))
+}
+
+fn applied(out: &Out) -> Value {
+    let j = doc(out);
+    assert_eq!(out.code, 0, "expected exit 0: {}", out.stderr);
+    assert_eq!(j["outcome"], "applied", "{j}");
+    j
+}
+
+fn refused(out: &Out) -> Value {
+    let j = doc(out);
+    assert_eq!(out.code, 1, "expected exit 1: {}", out.stderr);
+    assert_eq!(j["outcome"], "refused", "{j}");
+    j
+}
+
+fn msgs(j: &Value) -> Vec<String> {
+    j["diagnostics"]
+        .as_array()
+        .map(|ds| {
+            ds.iter()
+                .map(|d| d["msg"].as_str().unwrap_or_default().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+struct Fixture {
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Fixture {
+        let root =
+            std::env::temp_dir().join(format!("skill-loadout-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create fixture");
+        Fixture { root }
+    }
+    fn path(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+    fn repo(&self) -> PathBuf {
+        self.path("repo")
+    }
+    fn write(&self, rel: &str, text: &str) -> PathBuf {
+        let path = self.path(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdirs");
+        fs::write(&path, text).expect("write fixture file");
+        path
+    }
+    fn setup(&self, decl: Value) {
+        self.write("repo/setup.json", &decl.to_string());
+    }
+    fn gone(&self, rel: &str) -> bool {
+        fs::symlink_metadata(self.path(rel)).is_err()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn source_tree(fix: &Fixture) {
+    fix.write(
+        "repo/vendor/skills/alpha/SKILL.md",
+        "---\nname: alpha\n---\nalpha\n",
+    );
+    fix.write(
+        "repo/vendor/skills/beta/SKILL.md",
+        "---\nname: beta\n---\nbeta\n",
+    );
+    fix.write("repo/vendor/commands/review.md", "review things\n");
+}
+
+#[cfg(windows)]
+fn is_link(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    fs::symlink_metadata(path)
+        .map(|m| m.file_attributes() & 0x400 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn listing(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            out.push(
+                path.strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            );
+            if path.is_dir() && !is_link(&path) {
+                stack.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn plan_doc(fix: &Fixture) -> Value {
+    let out = loadout(&fix.repo(), &["--plan"]);
+    assert_eq!(out.code, 0, "--plan failed: {}", out.stderr);
+    doc(&out)
+}
+
+fn apply_rejection(fix: &Fixture, doc: &Value, needle: &str) {
+    let file = fix.write("forged.json", &doc.to_string());
+    let out = loadout(&fix.repo(), &["--apply-plan", file.to_str().unwrap()]);
+    assert_eq!(out.code, 1, "{needle}: {}", out.stdout);
+    assert!(
+        out.stderr.contains(needle),
+        "stderr {:?} lacks {:?}",
+        out.stderr,
+        needle
+    );
+}
+
+fn decl_error(fix: &Fixture, decl: Value, needle: &str) {
+    fix.setup(decl);
+    let out = loadout(&fix.repo(), &[]);
+    assert_eq!(out.code, 1, "{needle}: {}", out.stdout);
+    assert!(
+        out.stderr.contains(needle),
+        "stderr {:?} lacks {:?}",
+        out.stderr,
+        needle
+    );
+}
+
+#[test]
+fn version_flag_prints_the_version() {
+    let out = Command::new(BIN).arg("-V").output().expect("run -V");
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("skill-loadout "));
+}
+
+#[test]
+fn unknown_or_incomplete_arguments_exit_two() {
+    let fix = Fixture::new("arg-errors");
+    fs::create_dir_all(fix.repo()).unwrap();
+    for args in [&["--bogus"][..], &["--apply-plan"][..]] {
+        let out = loadout(&fix.repo(), args);
+        assert_eq!(out.code, 2, "args {args:?} → {}", out.stdout);
+    }
+}
+
+#[test]
+fn command_flags_do_not_combine() {
+    let fix = Fixture::new("combine-errors");
+    fs::create_dir_all(fix.repo()).unwrap();
+    let out = loadout(&fix.repo(), &["--plan", "--catalog"]);
+    assert_eq!(out.code, 2);
+    assert!(out.stderr.contains("does not combine"));
+    let out = loadout(&fix.repo(), &["--observe", "--dry-run"]);
+    assert_eq!(out.code, 2);
+    assert!(out.stderr.contains("--dry-run"));
+    let out = loadout(&fix.repo(), &["--apply-plan", "-", "--decl", "-"]);
+    assert_eq!(out.code, 2);
+    assert!(out.stderr.contains("stdin"));
+}
+
+#[test]
+fn a_repo_without_a_declaration_is_fatal() {
+    let fix = Fixture::new("no-decl");
+    fs::create_dir_all(fix.repo()).unwrap();
+    let out = loadout(&fix.repo(), &[]);
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains("No setup.json"));
+}
+
+#[test]
+fn declarations_that_are_not_objects_are_rejected() {
+    let fix = Fixture::new("non-object-decl");
+    fs::create_dir_all(fix.repo()).unwrap();
+    fix.write("repo/setup.json", "not json");
+    let out = loadout(&fix.repo(), &[]);
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains("not valid JSON"));
+    fix.write("repo/setup.json", "[1, 2]");
+    let out = loadout(&fix.repo(), &[]);
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains("must hold a JSON object"));
+}
+
+#[test]
+fn source_specs_are_validated() {
+    let fix = Fixture::new("source-validation");
+    fs::create_dir_all(fix.repo()).unwrap();
+    decl_error(&fix, json!({"sources": []}), "sources must be an object");
+    decl_error(
+        &fix,
+        json!({"sources": {"s": {"url": "file:///a/b", "path": "p"}}}),
+        "exactly one of url or path",
+    );
+    decl_error(
+        &fix,
+        json!({"sources": {"s": {}}}),
+        "exactly one of url or path",
+    );
+    decl_error(
+        &fix,
+        json!({"sources": {"s": {"url": "file:///a/b", "revision": "deadbeef"}}}),
+        "full 40 character commit id",
+    );
+    decl_error(
+        &fix,
+        json!({"sources": {"s": {"url": "file:///a/b"}}}),
+        "full 40 character commit id",
+    );
+    decl_error(
+        &fix,
+        json!({"sources": {"s": {"path": "vendor", "select": ["*", "skills"]}}}),
+        "either all owned Skills or explicit paths",
+    );
+}
+
+#[test]
+fn fanout_entries_are_validated() {
+    let fix = Fixture::new("fanout-validation");
+    fs::create_dir_all(fix.repo()).unwrap();
+    decl_error(
+        &fix,
+        json!({"fanout": 7}),
+        "fanout must be a path or a list",
+    );
+    decl_error(
+        &fix,
+        json!({"fanout": [7]}),
+        "a fanout entry must be a path or an object",
+    );
+    decl_error(
+        &fix,
+        json!({"fanout": [{"path": "w", "target": "claude"}]}),
+        "a path or a target, not both",
+    );
+    decl_error(
+        &fix,
+        json!({"fanout": [{"commands": false}]}),
+        "needs a path or a target",
+    );
+    decl_error(
+        &fix,
+        json!({"fanout": [{"target": "emacs"}]}),
+        "Unknown target",
+    );
+    decl_error(
+        &fix,
+        json!({"fanout": [{"path": "w", "commands": 3}]}),
+        "must be a name or false",
+    );
+}
+
+#[test]
+fn managed_or_doubled_windows_are_refused() {
+    let fix = Fixture::new("refused-windows");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [".sources/inner"]
+    }));
+    let j = refused(&loadout(&fix.repo(), &[]));
+    assert!(msgs(&j).iter().any(|m| m.contains("managed area")));
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "agents"}, {"target": "codex"}]
+    }));
+    let j = refused(&loadout(&fix.repo(), &[]));
+    assert!(msgs(&j)
+        .iter()
+        .any(|m| m.contains("Two declarations target the same directory")));
+}
+
+#[test]
+fn installing_links_skills_and_copies_commands() {
+    let fix = Fixture::new("install-happy");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}, {"target": "devin"}]
+    }));
+    let j = applied(&loadout(&fix.repo(), &[]));
+    assert_eq!(j["installed"], 5);
+
+    let alpha = fix.path("repo/.claude/skills/alpha");
+    assert!(is_link(&alpha), ".claude/skills/alpha should be a link");
+    assert_eq!(
+        fs::canonicalize(&alpha).unwrap(),
+        fs::canonicalize(fix.path("repo/vendor/skills/alpha")).unwrap()
+    );
+    assert!(is_link(&fix.path("repo/.claude/skills/beta")));
+    assert!(is_link(&fix.path("repo/.devin/skills/alpha")));
+
+    let review = fix.path("repo/.claude/commands/review.md");
+    assert!(review.is_file() && !is_link(&review));
+    assert_eq!(fs::read_to_string(&review).unwrap(), "review things\n");
+    let ledger: Value = serde_json::from_str(
+        &fs::read_to_string(fix.path("repo/.claude/commands/.agents-managed.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(ledger["review.md"].is_string());
+
+    assert!(!fix.path("repo/.devin/commands").exists());
+    assert!(msgs(&j).iter().any(|m| m.contains("no commands directory")));
+    assert!(fix.path("repo/.agents-state.json").is_file());
+}
+
+#[test]
+fn the_default_window_is_agents() {
+    let fix = Fixture::new("default-window");
+    source_tree(&fix);
+    fix.setup(json!({"sources": {"v": {"path": "vendor", "select": ["*"]}}}));
+    applied(&loadout(&fix.repo(), &[]));
+    assert!(is_link(&fix.path("repo/.agents/skills/alpha")));
+    assert!(fix.path("repo/.agents/commands/review.md").is_file());
+}
+
+#[test]
+fn a_second_apply_is_idempotent() {
+    let fix = Fixture::new("idempotent");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    applied(&loadout(&fix.repo(), &[]));
+    let j = applied(&loadout(&fix.repo(), &[]));
+    assert_eq!(j["changes"], json!([]));
+    assert_eq!(j["installed"], 0);
+}
+
+#[test]
+fn a_dry_run_writes_nothing() {
+    let fix = Fixture::new("dry-run");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    let out = loadout(&fix.repo(), &["--dry-run"]);
+    let j = doc(&out);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(j["outcome"], "planned");
+    assert!(fix.gone("repo/.claude"));
+    assert!(fix.gone("repo/.agents-state.json"));
+}
+
+#[test]
+fn observe_writes_nothing() {
+    let fix = Fixture::new("observe");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    let before = listing(&fix.repo());
+    let out = loadout(&fix.repo(), &["--observe"]);
+    let j = doc(&out);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(j["version"], 1);
+    assert!(j["windows"].as_array().is_some_and(|w| !w.is_empty()));
+    assert_eq!(before, listing(&fix.repo()));
+    assert!(fix.gone("repo/.agents-state.json"));
+}
+
+#[test]
+fn select_names_a_scope() {
+    let fix = Fixture::new("select-scope");
+    fix.write(
+        "repo/vendor/skills/alpha/SKILL.md",
+        "---\nname: alpha\n---\n",
+    );
+    fix.write(
+        "repo/vendor/vendor/skills/beta/SKILL.md",
+        "---\nname: beta\n---\n",
+    );
+    fix.write("repo/vendor/vendor/commands/vcmd.md", "v\n");
+    fix.write("repo/vendor/commands/root.md", "r\n");
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["vendor"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    applied(&loadout(&fix.repo(), &[]));
+    assert!(is_link(&fix.path("repo/.claude/skills/beta")));
+    assert!(fix.path("repo/.claude/commands/vcmd.md").is_file());
+    assert!(fix.gone("repo/.claude/skills/alpha"));
+    assert!(fix.gone("repo/.claude/commands/root.md"));
+
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["commands"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    applied(&loadout(&fix.repo(), &[]));
+    assert!(fix.path("repo/.claude/commands/root.md").is_file());
+    assert!(fix.gone("repo/.claude/commands/vcmd.md"));
+    assert!(fix.gone("repo/.claude/skills/beta"));
+}
+
+#[test]
+fn an_unmatched_select_is_a_fatal_refusal() {
+    let fix = Fixture::new("unmatched-select");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["ghost"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    let plan = loadout(&fix.repo(), &["--plan"]);
+    assert_eq!(plan.code, 1);
+    assert!(msgs(&doc(&plan)["plan"])
+        .iter()
+        .any(|m| m.contains("Select resolves to no Skills or commands")));
+    let j = refused(&loadout(&fix.repo(), &[]));
+    assert!(msgs(&j)
+        .iter()
+        .any(|m| m.contains("Select resolves to no Skills or commands")));
+    assert!(fix.gone("repo/.claude"));
+}
+
+#[test]
+fn disabled_names_are_not_installed() {
+    let fix = Fixture::new("disabled");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}],
+        "disabled": ["alpha", "review"]
+    }));
+    applied(&loadout(&fix.repo(), &[]));
+    assert!(fix.gone("repo/.claude/skills/alpha"));
+    assert!(is_link(&fix.path("repo/.claude/skills/beta")));
+    assert!(fix.gone("repo/.claude/commands/review.md"));
+}
+
+#[test]
+fn only_filters_a_window() {
+    let fix = Fixture::new("only-filter");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude", "only": ["alpha", "review"]}]
+    }));
+    applied(&loadout(&fix.repo(), &[]));
+    assert!(is_link(&fix.path("repo/.claude/skills/alpha")));
+    assert!(fix.path("repo/.claude/commands/review.md").is_file());
+    assert!(fix.gone("repo/.claude/skills/beta"));
+
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude", "only": ["alpha", "ghost"]}]
+    }));
+    let j = applied(&loadout(&fix.repo(), &[]));
+    assert!(msgs(&j)
+        .iter()
+        .any(|m| m.contains("Filter names no installed") && m.contains("ghost")));
+    assert!(fix.gone("repo/.claude/commands/review.md"));
+}
+
+#[test]
+fn duplicate_skill_names_are_fatal() {
+    let fix = Fixture::new("dup-skills");
+    fix.write("repo/one/skills/alpha/SKILL.md", "---\nname: alpha\n---\n");
+    fix.write("repo/two/skills/alpha/SKILL.md", "---\nname: alpha\n---\n");
+    fix.setup(json!({
+        "sources": {
+            "a": {"path": "one", "select": ["*"]},
+            "b": {"path": "two", "select": ["*"]}
+        },
+        "fanout": [{"target": "claude"}]
+    }));
+    let j = refused(&loadout(&fix.repo(), &[]));
+    assert!(msgs(&j)
+        .iter()
+        .any(|m| m.contains("Selected Skills have the same entry name: alpha")));
+}
+
+#[test]
+fn a_foreign_dir_shadowing_a_skill_is_a_refusal() {
+    let fix = Fixture::new("foreign-shadow");
+    source_tree(&fix);
+    fix.write("repo/.claude/skills/alpha/SKILL.md", "mine\n");
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    let j = refused(&loadout(&fix.repo(), &[]));
+    assert!(msgs(&j)
+        .iter()
+        .any(|m| m.contains("Foreign entry blocks a declared Skill")));
+    assert_eq!(
+        fs::read_to_string(fix.path("repo/.claude/skills/alpha/SKILL.md")).unwrap(),
+        "mine\n"
+    );
+    assert!(fix.gone("repo/.claude/skills/beta"));
+    assert!(fix.gone("repo/.claude/commands/review.md"));
+}
+
+#[test]
+fn retiring_a_window_removes_owned_entries_and_keeps_foreign() {
+    let fix = Fixture::new("retire-window");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    applied(&loadout(&fix.repo(), &[]));
+    fix.write("repo/.claude/skills/mine/SKILL.md", "keep\n");
+    fix.write("repo/.claude/commands/mine.md", "keep\n");
+
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "devin"}]
+    }));
+    applied(&loadout(&fix.repo(), &[]));
+
+    assert!(fix.gone("repo/.claude/skills/alpha"));
+    assert!(fix.gone("repo/.claude/skills/beta"));
+    assert!(fix.gone("repo/.claude/commands/review.md"));
+    assert!(fix.gone("repo/.claude/commands/.agents-managed.json"));
+    assert_eq!(
+        fs::read_to_string(fix.path("repo/.claude/skills/mine/SKILL.md")).unwrap(),
+        "keep\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fix.path("repo/.claude/commands/mine.md")).unwrap(),
+        "keep\n"
+    );
+    assert!(is_link(&fix.path("repo/.devin/skills/alpha")));
+    assert!(fix.path("repo/vendor/skills/alpha/SKILL.md").is_file());
+}
+
+#[test]
+fn removing_a_source_removes_its_managed_entries() {
+    let fix = Fixture::new("drop-source");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    applied(&loadout(&fix.repo(), &[]));
+
+    fix.setup(json!({"fanout": [{"target": "claude"}]}));
+    applied(&loadout(&fix.repo(), &[]));
+
+    assert!(fix.gone("repo/.claude/skills/alpha"));
+    assert!(fix.gone("repo/.claude/skills/beta"));
+    assert!(fix.gone("repo/.claude/commands/review.md"));
+    assert!(fix.path("repo/vendor/skills/alpha/SKILL.md").is_file());
+}
+
+#[test]
+fn copies_materialize_directories_and_drift_makes_them_foreign() {
+    let fix = Fixture::new("copies-drift");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"path": "flat", "copies": true, "commands": false}]
+    }));
+    applied(&loadout(&fix.repo(), &[]));
+
+    let copy = fix.path("repo/flat/alpha");
+    assert!(copy.is_dir() && !is_link(&copy));
+    assert_eq!(
+        fs::read_to_string(copy.join("SKILL.md")).unwrap(),
+        "---\nname: alpha\n---\nalpha\n"
+    );
+    let ledger: Value = serde_json::from_str(
+        &fs::read_to_string(fix.path("repo/flat/.agents-managed.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(ledger["alpha"].is_string() && ledger["beta"].is_string());
+
+    fs::write(
+        fix.path("repo/flat/alpha/SKILL.md"),
+        "---\nname: alpha\n---\nedited\n",
+    )
+    .unwrap();
+    let j = refused(&loadout(&fix.repo(), &[]));
+    assert!(msgs(&j)
+        .iter()
+        .any(|m| m.contains("Foreign entry blocks a declared Skill")));
+    assert_eq!(
+        fs::read_to_string(fix.path("repo/flat/alpha/SKILL.md")).unwrap(),
+        "---\nname: alpha\n---\nedited\n"
+    );
+}
+
+#[test]
+fn a_plan_round_trips_into_apply_plan() {
+    let fix = Fixture::new("plan-roundtrip");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    let d = plan_doc(&fix);
+    assert_eq!(d["version"], 1);
+    assert_eq!(Path::new(d["repo"].as_str().unwrap()), fix.repo());
+    assert!(d["windows"].as_array().is_some_and(|w| !w.is_empty()));
+
+    let file = fix.write("plan.json", &d.to_string());
+    let dry = loadout(
+        &fix.repo(),
+        &["--apply-plan", file.to_str().unwrap(), "--dry-run"],
+    );
+    let j = doc(&dry);
+    assert_eq!(dry.code, 0, "{}", dry.stderr);
+    assert_eq!(j["outcome"], "planned");
+    assert!(fix.gone("repo/.claude"));
+
+    let out = loadout_stdin(&fix.repo(), &["--apply-plan", "-"], Some(&d.to_string()));
+    applied(&out);
+    assert!(is_link(&fix.path("repo/.claude/skills/alpha")));
+    assert!(fix.path("repo/.claude/commands/review.md").is_file());
+}
+
+#[test]
+fn forged_plan_documents_are_rejected() {
+    let fix = Fixture::new("forged-plan");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    let base = plan_doc(&fix);
+
+    let mut d = base.clone();
+    d["version"] = json!(2);
+    apply_rejection(&fix, &d, "version is not supported");
+
+    let mut d = base.clone();
+    d["repo"] = json!(fix.path("elsewhere").to_string_lossy());
+    apply_rejection(&fix, &d, "was generated for");
+
+    let mut d = base.clone();
+    d["windows"] = json!([]);
+    apply_rejection(&fix, &d, "do not match the declaration");
+
+    let mut d = base.clone();
+    d["windows"] = json!([{
+        "dir": fix.path("repo/w").to_string_lossy(),
+        "kind": "retired"
+    }]);
+    apply_rejection(&fix, &d, "non-declared window");
+
+    let mut d = base.clone();
+    d["plan"]["reconciles"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"dir": fix.path("repo/rogue").to_string_lossy(), "kind": "links"}));
+    apply_rejection(&fix, &d, "does not declare");
+
+    fix.write("repo/.claude/commands/foreign.md", "mine\n");
+    let mut d = plan_doc(&fix);
+    let reconcile = d["plan"]["reconciles"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| {
+            r["dir"]
+                .as_str()
+                .map(|s| s.replace('\\', "/").ends_with(".claude/commands"))
+                .unwrap_or(false)
+        })
+        .expect("commands reconcile");
+    reconcile["changes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"remove": {"name": "foreign.md"}}));
+    apply_rejection(&fix, &d, "foreign");
+
+    let mut d = base.clone();
+    d["plan"]["diagnostics"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"level": "fatal", "msg": "forged"}));
+    let file = fix.write("forged.json", &d.to_string());
+    let out = loadout(&fix.repo(), &["--apply-plan", file.to_str().unwrap()]);
+    refused(&out);
+    assert!(fix.gone("repo/.claude/skills/alpha"));
+
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "devin"}]
+    }));
+    apply_rejection(&fix, &base, "do not match the declaration");
+}
+
+#[test]
+fn installs_into_a_retired_window_are_rejected() {
+    let fix = Fixture::new("retired-install");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    applied(&loadout(&fix.repo(), &[]));
+
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "devin"}]
+    }));
+    let mut d = plan_doc(&fix);
+    let reconcile = d["plan"]["reconciles"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| {
+            r["dir"]
+                .as_str()
+                .map(|s| s.replace('\\', "/").ends_with(".claude/skills"))
+                .unwrap_or(false)
+        })
+        .expect("retired .claude/skills reconcile");
+    reconcile["changes"].as_array_mut().unwrap().push(json!({
+        "install": {
+            "name": "evil",
+            "to": fix.path("repo/vendor/skills/alpha").to_string_lossy()
+        }
+    }));
+    apply_rejection(&fix, &d, "retired window");
+}
+
+#[test]
+fn warnings_do_not_block_an_apply() {
+    let fix = Fixture::new("warn-only");
+    fix.setup(json!({
+        "sources": {"v": {"path": "missing", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    let j = applied(&loadout(&fix.repo(), &[]));
+    assert!(msgs(&j)
+        .iter()
+        .any(|m| m.contains("Source path does not exist")));
+
+    fix.write("repo/vendor/skills/noname/SKILL.md", "no name here\n");
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    let j = applied(&loadout(&fix.repo(), &[]));
+    assert!(msgs(&j).iter().any(|m| m.contains("no valid name")));
+    assert!(fix.gone("repo/.claude/skills/noname"));
+}
+
+#[test]
+fn the_decl_flag_selects_a_declaration() {
+    let fix = Fixture::new("decl-flag");
+    source_tree(&fix);
+    fs::create_dir_all(fix.repo()).unwrap();
+    let decl = json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    });
+    let file = fix.write("alt.json", &decl.to_string());
+    applied(&loadout(&fix.repo(), &["--decl", file.to_str().unwrap()]));
+    assert!(is_link(&fix.path("repo/.claude/skills/alpha")));
+
+    let fix = Fixture::new("decl-stdin");
+    source_tree(&fix);
+    fs::create_dir_all(fix.repo()).unwrap();
+    applied(&loadout_stdin(
+        &fix.repo(),
+        &["--decl", "-"],
+        Some(&decl.to_string()),
+    ));
+    assert!(is_link(&fix.path("repo/.claude/skills/alpha")));
+}
+
+#[test]
+fn catalog_lists_what_a_source_offers() {
+    let fix = Fixture::new("catalog");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["skills"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    let out = loadout(&fix.repo(), &["--catalog"]);
+    let j = doc(&out);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(j["version"], 1);
+    let src = &j["sources"][0];
+    assert_eq!(src["name"], "v");
+    assert_eq!(src["kind"], "local");
+    assert_eq!(src["url"], Value::Null);
+    let names: Vec<&str> = src["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(names.contains(&"alpha") && names.contains(&"beta"));
+    assert!(src["commands"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("commands/review.md")));
+}
+
+#[test]
+fn fetch_on_local_sources_is_a_noop() {
+    let fix = Fixture::new("fetch-local");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    let out = loadout(&fix.repo(), &["--fetch"]);
+    let j = doc(&out);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(j["diagnostics"], json!([]));
+    assert!(fix.gone("repo/.claude"));
+}
+
+#[test]
+fn git_sources_are_materialized_and_installed() {
+    let fix = Fixture::new("git-source");
+    let up = fix.path("upstream/repo");
+    fs::create_dir_all(&up).unwrap();
+    git(&up, &["init", "--quiet"]);
+    fix.write(
+        "upstream/repo/skills/gamma/SKILL.md",
+        "---\nname: gamma\n---\n",
+    );
+    fix.write("upstream/repo/commands/g.md", "g\n");
+    git(&up, &["add", "-A"]);
+    git(
+        &up,
+        &[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    );
+    // the binary fetches a raw sha with a blob filter; both need opt-ins on the
+    // upload-pack side
+    git(&up, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    git(&up, &["config", "uploadpack.allowFilter", "true"]);
+    let sha = git(&up, &["rev-parse", "HEAD"]);
+    assert_eq!(sha.len(), 40);
+
+    let url = format!("file:///{}", up.to_string_lossy().replace('\\', "/"));
+    fix.setup(json!({
+        "sources": {"g": {"url": url, "revision": sha, "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    let j = applied(&loadout(&fix.repo(), &[]));
+    assert_eq!(j["installed"], 2);
+    assert!(fix.path("repo/.sources/upstream/repo/.git").exists());
+    assert!(is_link(&fix.path("repo/.claude/skills/gamma")));
+    assert_eq!(
+        fs::read(fix.path("repo/.claude/commands/g.md")).unwrap(),
+        fs::read(fix.path("repo/.sources/upstream/repo/commands/g.md")).unwrap()
+    );
+}
