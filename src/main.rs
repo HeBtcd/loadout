@@ -13,40 +13,31 @@ use engine::Level;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-enum Intent {
+struct Common {
+    repo: PathBuf,
+    decl: Option<PathBuf>,
+}
+
+enum Cmd {
     Version,
-    Run {
-        repo: PathBuf,
+    Fetch(Common),
+    Catalog(Common),
+    Plan(Common),
+    Apply {
+        common: Common,
         dry: bool,
-        decl: Option<PathBuf>,
-    },
-    Catalog {
-        repo: PathBuf,
-        decl: Option<PathBuf>,
-    },
-    Observe {
-        repo: PathBuf,
-        decl: Option<PathBuf>,
-    },
-    PlanDoc {
-        repo: PathBuf,
-        decl: Option<PathBuf>,
     },
     ApplyPlan {
-        repo: PathBuf,
+        common: Common,
         file: PathBuf,
         dry: bool,
-        decl: Option<PathBuf>,
     },
-    Fetch {
-        repo: PathBuf,
-        decl: Option<PathBuf>,
-    },
+    Observe(Common),
 }
 
 fn main() {
     let code = match parse(env::args().skip(1)) {
-        Ok(intent) => run(intent).unwrap_or_else(|e| {
+        Ok(cmd) => run(cmd).unwrap_or_else(|e| {
             eprintln!("{e}");
             1
         }),
@@ -58,121 +49,147 @@ fn main() {
     std::process::exit(code);
 }
 
-fn run(intent: Intent) -> io::Result<i32> {
-    match intent {
-        Intent::Version => println!("skill-loadout {VERSION}"),
-        Intent::Run { repo, dry, decl } => {
-            let report = ops::run_session(&repo, dry, decl.as_deref())?;
+fn run(cmd: Cmd) -> io::Result<i32> {
+    match cmd {
+        Cmd::Version => {
+            println!("skill-loadout {VERSION}");
+            Ok(0)
+        }
+        Cmd::Apply { common, dry } => {
+            let report = ops::run_session(&common.repo, dry, common.decl.as_deref())?;
             println!("{}", ops::report_json(&report));
-            return Ok(report.exit_code());
+            Ok(report.exit_code())
         }
-        Intent::Catalog { repo, decl } => {
-            let doc = planio::catalog(&repo, decl.as_deref())?;
+        Cmd::Catalog(common) => {
+            let doc = planio::catalog(&common.repo, common.decl.as_deref())?;
             println!("{}", doc.text);
-            return Ok(doc.exit_code());
+            Ok(doc.exit_code())
         }
-        Intent::PlanDoc { repo, decl } => {
-            let doc = planio::plan_doc(&repo, decl.as_deref())?;
+        Cmd::Plan(common) => {
+            let doc = planio::plan_doc(&common.repo, common.decl.as_deref())?;
             println!("{}", doc.text);
-            return Ok(doc.exit_code());
+            Ok(doc.exit_code())
         }
-        Intent::Observe { repo, decl } => {
-            let doc = planio::observe_json(&repo, decl.as_deref())?;
+        Cmd::Observe(common) => {
+            let doc = planio::observe_json(&common.repo, common.decl.as_deref())?;
             println!("{}", doc.text);
-            return Ok(doc.exit_code());
+            Ok(doc.exit_code())
         }
-        Intent::ApplyPlan {
-            repo,
-            file,
-            dry,
-            decl,
-        } => {
-            let report = planio::apply_plan(&repo, &file, dry, decl.as_deref())?;
+        Cmd::ApplyPlan { common, file, dry } => {
+            let report = planio::apply_plan(&common.repo, &file, dry, common.decl.as_deref())?;
             println!("{}", ops::report_json(&report));
-            return Ok(report.exit_code());
+            Ok(report.exit_code())
         }
-        Intent::Fetch { repo, decl } => {
-            let diagnostics = planio::fetch(&repo, decl.as_deref())?;
+        Cmd::Fetch(common) => {
+            let diagnostics = planio::fetch(&common.repo, common.decl.as_deref())?;
             let fatal = diagnostics.iter().any(|d| d.level == Level::Fatal);
             println!("{}", serde_json::json!({ "diagnostics": diagnostics }));
-            return Ok(i32::from(fatal));
+            Ok(i32::from(fatal))
         }
     }
-    Ok(0)
 }
 
-fn parse(args: impl Iterator<Item = String>) -> Result<Intent, String> {
-    let mut args = args;
-    let (mut repo, mut decl, mut dry) = (None, None, false);
-    let mut command: Option<(String, Option<String>)> = None;
+fn parse(mut args: impl Iterator<Item = String>) -> Result<Cmd, String> {
+    let (mut repo, mut decl) = (None, None);
     while let Some(arg) = args.next() {
-        let flag = arg.as_str();
-        match flag {
-            "-V" | "--version" => return Ok(Intent::Version),
-            "--repo" => {
-                repo = Some(PathBuf::from(value(&mut args, flag)?));
-            }
-            "--dry-run" => dry = true,
-            "--decl" => {
-                decl = Some(PathBuf::from(value(&mut args, flag)?));
-            }
-            "--catalog" | "--plan" | "--fetch" | "--observe" | "--apply-plan" => {
-                if let Some((first, _)) = &command {
-                    return Err(format!("{first} does not combine with {flag}"));
+        let token = arg.as_str();
+        match token {
+            "-V" | "--version" => {
+                if repo.is_some() || decl.is_some() {
+                    return Err(format!("{token} does not combine with other options"));
                 }
-                let file = (flag == "--apply-plan")
-                    .then(|| value(&mut args, flag))
-                    .transpose()?;
-                command = Some((arg, file));
+                if let Some(extra) = args.next() {
+                    return Err(format!("Unexpected argument after {token}: {extra}"));
+                }
+                return Ok(Cmd::Version);
             }
+            "--repo" => repo = Some(PathBuf::from(value(&mut args, token)?)),
+            "--decl" => decl = Some(PathBuf::from(value(&mut args, token)?)),
+            "fetch" => return Ok(Cmd::Fetch(parse_common(token, args, repo, decl)?)),
+            "catalog" => return Ok(Cmd::Catalog(parse_common(token, args, repo, decl)?)),
+            "plan" => return Ok(Cmd::Plan(parse_common(token, args, repo, decl)?)),
+            "observe" => return Ok(Cmd::Observe(parse_common(token, args, repo, decl)?)),
+            "apply" => return parse_apply(args, repo, decl),
+            "apply-plan" => return parse_apply_plan(args, repo, decl),
             other => return Err(format!("Unknown argument: {other}")),
         }
     }
-    if dry && command.as_ref().is_some_and(|(f, _)| f != "--apply-plan") {
-        let flag = command.as_ref().map(|(f, _)| f.as_str()).unwrap_or("");
-        return Err(format!("--dry-run does not combine with {flag}"));
+    Err("Missing subcommand (expected: fetch, catalog, plan, apply, apply-plan, observe)".into())
+}
+
+fn parse_common(
+    verb: &str,
+    mut args: impl Iterator<Item = String>,
+    mut repo: Option<PathBuf>,
+    mut decl: Option<PathBuf>,
+) -> Result<Common, String> {
+    while let Some(arg) = args.next() {
+        let token = arg.as_str();
+        match token {
+            "--repo" => repo = Some(PathBuf::from(value(&mut args, token)?)),
+            "--decl" => decl = Some(PathBuf::from(value(&mut args, token)?)),
+            other => return Err(format!("Unexpected argument for {verb}: {other}")),
+        }
     }
-    let resolve_repo = |repo: Option<PathBuf>| {
-        resolve(&repo.unwrap_or_else(|| PathBuf::from("."))).map_err(|e| e.to_string())
-    };
-    Ok(match command {
-        None => Intent::Run {
-            repo: resolve_repo(repo)?,
-            dry,
-            decl,
-        },
-        Some((flag, file)) => match flag.as_str() {
-            "--catalog" => Intent::Catalog {
-                repo: resolve_repo(repo)?,
-                decl,
-            },
-            "--plan" => Intent::PlanDoc {
-                repo: resolve_repo(repo)?,
-                decl,
-            },
-            "--observe" => Intent::Observe {
-                repo: resolve_repo(repo)?,
-                decl,
-            },
-            "--fetch" => Intent::Fetch {
-                repo: resolve_repo(repo)?,
-                decl,
-            },
-            "--apply-plan" => {
-                let file = file.unwrap();
-                if file == "-" && decl.as_deref() == Some(Path::new("-")) {
-                    return Err("--apply-plan - and --decl - cannot both read stdin".to_owned());
-                }
-                Intent::ApplyPlan {
-                    repo: resolve_repo(repo)?,
-                    file: PathBuf::from(file),
-                    dry,
-                    decl,
-                }
-            }
-            _ => unreachable!("command flags are fixed"),
-        },
+    build_common(repo, decl)
+}
+
+fn parse_apply(
+    mut args: impl Iterator<Item = String>,
+    mut repo: Option<PathBuf>,
+    mut decl: Option<PathBuf>,
+) -> Result<Cmd, String> {
+    let mut dry = false;
+    while let Some(arg) = args.next() {
+        let token = arg.as_str();
+        match token {
+            "--repo" => repo = Some(PathBuf::from(value(&mut args, token)?)),
+            "--decl" => decl = Some(PathBuf::from(value(&mut args, token)?)),
+            "--dry-run" => dry = true,
+            other => return Err(format!("Unexpected argument for apply: {other}")),
+        }
+    }
+    Ok(Cmd::Apply {
+        common: build_common(repo, decl)?,
+        dry,
     })
+}
+
+fn parse_apply_plan(
+    mut args: impl Iterator<Item = String>,
+    mut repo: Option<PathBuf>,
+    mut decl: Option<PathBuf>,
+) -> Result<Cmd, String> {
+    let mut dry = false;
+    let mut file: Option<PathBuf> = None;
+    while let Some(arg) = args.next() {
+        let token = arg.as_str();
+        match token {
+            "--repo" => repo = Some(PathBuf::from(value(&mut args, token)?)),
+            "--decl" => decl = Some(PathBuf::from(value(&mut args, token)?)),
+            "--dry-run" => dry = true,
+            other if other != "-" && other.starts_with('-') => {
+                return Err(format!("Unexpected argument for apply-plan: {other}"));
+            }
+            other => {
+                if file.is_some() {
+                    return Err(format!("Unexpected argument for apply-plan: {other}"));
+                }
+                file = Some(PathBuf::from(other));
+            }
+        }
+    }
+    let file = file.ok_or_else(|| "apply-plan needs a plan file".to_owned())?;
+    let common = build_common(repo, decl)?;
+    if file.as_os_str() == "-" && common.decl.as_deref() == Some(Path::new("-")) {
+        return Err("apply-plan - and --decl - cannot both read stdin".to_owned());
+    }
+    Ok(Cmd::ApplyPlan { common, file, dry })
+}
+
+fn build_common(repo: Option<PathBuf>, decl: Option<PathBuf>) -> Result<Common, String> {
+    let repo = resolve(&repo.unwrap_or_else(|| PathBuf::from("."))).map_err(|e| e.to_string())?;
+    Ok(Common { repo, decl })
 }
 
 fn value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {

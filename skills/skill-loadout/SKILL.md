@@ -5,11 +5,11 @@ description: "Drive the skill-loadout synchronizer: declare sources and windows 
 
 # Skill Loadout
 
-skill-loadout installs skills and commands from declared sources into harness window directories (the folders agent tools load skills from). One binary, mutually exclusive command flags, and every verb prints one JSON document to stdout. Exit codes: 0 success, 1 failure (fatal diagnostics, refusal, error), 2 bad arguments. There is no --help and no --json.
+skill-loadout installs skills and commands from declared sources into harness window directories (the folders agent tools load skills from). One binary, algebraic subcommands, and every command prints one JSON document to stdout. Exit codes: 0 success, 1 failure (fatal diagnostics, refusal, error), 2 bad arguments. There is no --help and no --json.
 
 ## Declare
 
-`<repo>/setup.json` holds the declaration; `--repo` selects the repo (default `.`), `--decl <file>` reads another file (`-` reads stdin).
+`<repo>/setup.json` holds the declaration; `--repo` selects the repo (default `.`), `--decl <file>` reads another file (`-` reads stdin). `--repo` and `--decl` may appear before or after the subcommand.
 
 ```json
 {
@@ -34,30 +34,30 @@ skill-loadout installs skills and commands from declared sources into harness wi
 - `disabled` drops entries by name.
 - A fanout entry is a path string, `{"path": ...}`, or `{"target": id}`; `{repo}` and `~` expand inside paths. Options: `only`/`exclude` filter names, `commands` overrides the commands directory name or `false` disables it, `copies: true` copies skill trees instead of linking (commands are always copied). Known targets: agents, claude, codex, cursor, windsurf, opencode, kiro, grok, github, copilot, devin, amp, cline, gemini, goose, junie, warp, zed. No fanout installs everything into `.agents/skills` with a sibling `.agents/commands`.
 
-## Verbs
+## Subcommands
 
-- Bare run fetches, plans, applies; prints `{"outcome": "applied"|"planned"|"refused", "changes", "diagnostics", "installed"}`. `--dry-run` stops at planned.
-- `--fetch` clones and pins the git sources; prints `{"diagnostics"}`.
-- `--catalog` reports what each source offers, ignoring declared select: `{version, sources: [{name, kind, url, revision, path, manifests, skills, commands}], diagnostics}`.
-- `--plan` prints a plan document `{version, repo, windows, plan}`: wanted entries plus per-directory install/replace/remove changes.
-- `--apply-plan <file>` revalidates a plan document against the declaration and the live filesystem, then writes (`-` reads stdin, `--dry-run` validates only).
-- `--observe` prints current window contents: `{version, windows, dirs, diagnostics}`.
+- `apply [--dry-run]` fetches, plans, applies; prints `{"outcome": "applied"|"planned"|"refused", "changes", "diagnostics", "installed"}`. `--dry-run` stops at planned.
+- `fetch` clones and pins the git sources; prints `{"diagnostics"}`.
+- `catalog` reports what each source offers, ignoring declared select: `{version, sources: [{name, kind, url, revision, path, manifests, skills, commands}], diagnostics}`.
+- `plan` prints a plan document `{version, repo, windows, plan}`: wanted entries plus per-directory install/replace/remove changes.
+- `apply-plan <file> [--dry-run]` revalidates a plan document against the declaration and the live filesystem, then writes (`-` reads stdin, `--dry-run` validates only).
+- `observe` prints current window contents: `{version, windows, dirs, diagnostics}`.
 - `-V`/`--version` prints the version.
 
-Diagnostics are `{level: "fatal"|"warn", msg}`; a fatal exits 1 and a write is refused. Catalog, plan, fetch, and bare runs fetch git sources; observe and apply-plan work offline. `--dry-run` pairs only with a bare run or --apply-plan; `--decl -` and `--apply-plan -` cannot share stdin.
+Diagnostics are `{level: "fatal"|"warn", msg}`; a fatal exits 1 and a write is refused. `catalog`, `plan`, `fetch`, and `apply` fetch git sources; `observe` and `apply-plan` work offline. `--dry-run` is only accepted by `apply` and `apply-plan`; `--decl -` and `apply-plan -` cannot share stdin.
 
 ## Compose
 
 ```sh
-skill-loadout --repo . --fetch
-skill-loadout --repo . --catalog > catalog.json   # read offerings, refine select
-skill-loadout --repo . --plan > plan.json
-skill-loadout --repo . --apply-plan plan.json --dry-run
-skill-loadout --repo . --apply-plan plan.json
-skill-loadout --repo . --observe                  # verify the windows
+skill-loadout --repo . fetch
+skill-loadout --repo . catalog > catalog.json   # read offerings, refine select
+skill-loadout --repo . plan > plan.json
+skill-loadout --repo . apply-plan plan.json --dry-run
+skill-loadout --repo . apply-plan plan.json
+skill-loadout --repo . observe                  # verify the windows
 ```
 
-Feed `--plan` output to `--apply-plan` unchanged: apply refuses a document whose repo, windows, or change targets do not match the declaration and managed roots, so treat the document as inspectable, not as a template.
+Feed `plan` output to `apply-plan` unchanged: apply refuses a document whose repo, windows, or change targets do not match the declaration and managed roots, so treat the document as inspectable, not as a template.
 
 ## Ownership
 

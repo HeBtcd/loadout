@@ -342,6 +342,14 @@ pub struct Window {
 }
 
 impl Window {
+    pub fn skills_kind(&self) -> ReconcileKind {
+        if self.copies {
+            ReconcileKind::Copies
+        } else {
+            ReconcileKind::Links
+        }
+    }
+
     fn admits(&self, name: &str) -> bool {
         match &self.kind {
             WindowKind::Retired | WindowKind::RetiredCommands => false,
@@ -500,12 +508,7 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
         if window.kind == WindowKind::RetiredCommands {
             jobs.push((window.dir.clone(), files, ReconcileKind::Copies, "command"));
         } else {
-            let skills_kind = if window.copies {
-                ReconcileKind::Copies
-            } else {
-                ReconcileKind::Links
-            };
-            jobs.push((window.dir.clone(), links, skills_kind, "Skill"));
+            jobs.push((window.dir.clone(), links, window.skills_kind(), "Skill"));
             match &window.commands_dir {
                 Some(cdir) => jobs.push((cdir.clone(), files, ReconcileKind::Copies, "command")),
                 None if !files.is_empty() => diagnostics.push(Diagnostic::warn(format!(
@@ -520,7 +523,14 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
                 .dirs
                 .get(&dir)
                 .expect("decide jobs are drawn from observed dirs");
-            if kind == ReconcileKind::Copies && want.is_empty() && seen.managed.is_empty() {
+            if kind == ReconcileKind::Copies
+                && want.is_empty()
+                && seen.managed.is_empty()
+                && !seen
+                    .entries
+                    .values()
+                    .any(|e| matches!(e, Entry::Link(t) if owns(t)))
+            {
                 continue;
             }
             let owned = |name: &str, entry: &Entry| match entry {
@@ -722,6 +732,12 @@ pub(crate) fn validate(plan: &Plan, facts: &PlanFacts) -> Result<(), String> {
                 return Err(format!("Plan carries an invalid entry name: {name}"));
             }
         }
+        if reconcile.kind == ReconcileKind::Links && !reconcile.marker.is_empty() {
+            return Err(format!(
+                "Plan marker is invalid for links reconcile: {}",
+                reconcile.dir.display()
+            ));
+        }
         if reconcile.kind == ReconcileKind::Copies {
             let removed: BTreeSet<&str> = reconcile
                 .changes
@@ -789,18 +805,12 @@ pub(crate) fn validate(plan: &Plan, facts: &PlanFacts) -> Result<(), String> {
         }
         for (change, cfacts) in reconcile.changes.iter().zip(&rfacts.changes) {
             if let Some(entry) = &cfacts.entry {
-                let owned = match reconcile.kind {
-                    ReconcileKind::Links => match entry {
-                        Entry::Link(target) => into_roots(target),
-                        _ => false,
-                    },
-                    ReconcileKind::Copies => match entry {
-                        Entry::Link(target) => into_roots(target),
-                        Entry::File(hash) | Entry::Dir(hash) => {
-                            rfacts.ledger.get(change.name()) == Some(hash)
-                        }
-                        Entry::Other => false,
-                    },
+                let owned = match entry {
+                    Entry::Link(target) => into_roots(target),
+                    Entry::File(hash) | Entry::Dir(hash) => {
+                        rfacts.ledger.get(change.name()) == Some(hash)
+                    }
+                    Entry::Other => false,
                 };
                 if !owned {
                     return Err(format!(
@@ -1030,7 +1040,7 @@ fn walk_source(root: &Path) -> io::Result<Vec<String>> {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
-            if entry.file_name() == ".git" {
+            if entry.file_name() == ".git" || fs_ops::is_reparse(&path) {
                 continue;
             }
             if entry.file_type()?.is_dir() {
@@ -1071,6 +1081,7 @@ fn read_dir(dir: &Path, kind: ReconcileKind) -> io::Result<Observed> {
     if !dir.is_dir() {
         return Ok(observed);
     }
+    observed.managed = managed_at(&dir.join(MANAGED))?;
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         let name = path
@@ -1078,23 +1089,24 @@ fn read_dir(dir: &Path, kind: ReconcileKind) -> io::Result<Observed> {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        if kind == ReconcileKind::Copies && name.starts_with('.') {
+        if !fs_ops::is_reparse(&path)
+            && ((kind == ReconcileKind::Copies && name.starts_with('.')) || name == MANAGED)
+        {
             continue;
         }
+        let inspect_copy = kind == ReconcileKind::Copies || observed.managed.contains_key(&name);
         let found = match fs_ops::link_target(&path) {
             Some(target) => Entry::Link(target),
-            None if kind == ReconcileKind::Copies && path.is_dir() => {
+            None if fs_ops::is_reparse(&path) => Entry::Other,
+            None if inspect_copy && path.is_dir() => {
                 fs_ops::tree_hash(&path).map_or(Entry::Other, Entry::Dir)
             }
-            None if kind == ReconcileKind::Copies && path.is_file() => {
+            None if inspect_copy && path.is_file() => {
                 fs::read(&path).map_or(Entry::Other, |bytes| Entry::File(content_hash(&bytes)))
             }
             None => Entry::Other,
         };
         observed.entries.insert(name, found);
-    }
-    if kind == ReconcileKind::Copies {
-        observed.managed = managed_at(&dir.join(MANAGED))?;
     }
     Ok(observed)
 }
@@ -1274,8 +1286,7 @@ pub fn observe(
     for window in &windows {
         let dir_kind = match window.kind {
             WindowKind::RetiredCommands => ReconcileKind::Copies,
-            _ if window.copies => ReconcileKind::Copies,
-            _ => ReconcileKind::Links,
+            _ => window.skills_kind(),
         };
         dirs.insert(window.dir.clone(), read_dir(&window.dir, dir_kind)?);
         if let Some(declared) = &window.commands_dir {
@@ -1409,22 +1420,19 @@ pub fn check<'a>(
         .collect();
     let mut reconciles = Vec::with_capacity(plan.reconciles.len());
     for reconcile in &plan.reconciles {
-        let ledger = match reconcile.kind {
-            ReconcileKind::Copies => {
-                let path = reconcile.dir.join(MANAGED);
-                if fs_ops::is_reparse(&path) {
-                    BTreeMap::new()
-                } else {
-                    managed_at(&path)?
-                }
-            }
-            ReconcileKind::Links => BTreeMap::new(),
+        let ledger_path = reconcile.dir.join(MANAGED);
+        let ledger = if fs_ops::is_reparse(&ledger_path) {
+            BTreeMap::new()
+        } else {
+            managed_at(&ledger_path)?
         };
         let ledger_live = ledger
             .keys()
             .map(|name| {
                 let path = reconcile.dir.join(name);
-                let hash = if path.is_dir() {
+                let hash = if fs_ops::is_reparse(&path) {
+                    None
+                } else if path.is_dir() {
                     fs_ops::tree_hash(&path).ok()
                 } else {
                     fs::read(&path).ok().map(|bytes| content_hash(&bytes))
@@ -1441,7 +1449,8 @@ pub fn check<'a>(
                     None
                 } else {
                     Some(match fs_ops::link_target(&path) {
-                        Some(target) => Entry::Link(fs_ops::normalize(&target)),
+                        Some(target) => Entry::Link(target),
+                        None if fs_ops::is_reparse(&path) => Entry::Other,
                         None if path.is_dir() => {
                             fs_ops::tree_hash(&path).map_or(Entry::Other, Entry::Dir)
                         }
@@ -1515,24 +1524,25 @@ pub fn apply(checked: CheckedPlan<'_>) -> io::Result<()> {
                 Change::Remove { name } => (name, None),
             };
             let path = reconcile.dir.join(name);
-            let satisfied =
-                match to {
-                    Some(target) if reconcile.kind == ReconcileKind::Copies => {
-                        if target.is_dir() {
-                            fs_ops::tree_hash(&path)
-                                .ok()
-                                .zip(fs_ops::tree_hash(target).ok())
-                                .is_some_and(|(have, want)| have == want)
-                        } else {
-                            fs::read(&path).ok().zip(fs::read(target).ok()).is_some_and(
-                                |(have, want)| content_hash(&have) == content_hash(&want),
-                            )
-                        }
+            let satisfied = match to {
+                Some(target) if reconcile.kind == ReconcileKind::Copies => {
+                    if fs_ops::is_reparse(&path) {
+                        false
+                    } else if target.is_dir() {
+                        fs_ops::tree_hash(&path)
+                            .ok()
+                            .zip(fs_ops::tree_hash(target).ok())
+                            .is_some_and(|(have, want)| have == want)
+                    } else {
+                        fs::read(&path).ok().zip(fs::read(target).ok()).is_some_and(
+                            |(have, want)| content_hash(&have) == content_hash(&want),
+                        )
                     }
-                    Some(target) => fs_ops::link_target(&path)
-                        .is_some_and(|found| fs_ops::path_eq(&found, target)),
-                    None => false,
-                };
+                }
+                Some(target) => fs_ops::link_target(&path)
+                    .is_some_and(|found| fs_ops::path_eq(&found, target)),
+                None => false,
+            };
             if !satisfied {
                 if fs::symlink_metadata(&path).is_ok() {
                     fs_ops::remove_tree(&path)?;
@@ -1553,16 +1563,14 @@ pub fn apply(checked: CheckedPlan<'_>) -> io::Result<()> {
                 }
             }
         }
-        if reconcile.kind == ReconcileKind::Copies {
-            let marker = reconcile.dir.join(MANAGED);
-            if reconcile.marker.is_empty() {
-                if let Err(e) = fs::remove_file(&marker) {
-                    if e.kind() != io::ErrorKind::NotFound {
-                        return Err(e);
-                    }
+        let marker = reconcile.dir.join(MANAGED);
+        if reconcile.kind == ReconcileKind::Copies && !reconcile.marker.is_empty() {
+            fs_ops::write_text(&marker, &write_managed(&reconcile.marker))?;
+        } else if !fs_ops::is_reparse(&marker) {
+            if let Err(e) = fs::remove_file(&marker) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    return Err(e);
                 }
-            } else {
-                fs_ops::write_text(&marker, &write_managed(&reconcile.marker))?;
             }
         }
     }
@@ -1581,12 +1589,12 @@ pub fn expand(entry: &str, repo: &Path) -> io::Result<PathBuf> {
             std::env::var("HOME")
         }
         .map_err(|_| io::Error::other("Cannot resolve the home directory"))?;
-        return Ok(Path::new(&home).join(rest));
+        return Ok(fs_ops::normalize(&Path::new(&home).join(rest)));
     }
     let path = Path::new(&expanded);
     Ok(if path.is_absolute() {
         fs_ops::normalize(path)
     } else {
-        repo.join(path)
+        fs_ops::normalize(&repo.join(path))
     })
 }
