@@ -198,12 +198,21 @@ fn parse_fanout(value: Option<&Value>) -> io::Result<Vec<Fanout>> {
                     ))
                 }
             };
+        let copies = match item.get("copies") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(io::Error::other(
+                    "a fanout copies entry must be a boolean",
+                ))
+            }
+        };
         Ok(Fanout {
             path,
             only: string_list(item.get("only"))?,
             exclude: string_list(item.get("exclude"))?,
             commands: commands_dir_of(default_commands, item.get("commands"))?,
-            copies: item.get("copies") == Some(&Value::Bool(true)),
+            copies,
         })
     };
     match value {

@@ -2,7 +2,23 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(windows)]
+fn strip_verbatim(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        if rest.as_bytes().get(1) == Some(&b':') {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 pub fn normalize(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    let path = &strip_verbatim(path);
     let mut out = PathBuf::new();
     let mut rooted = false;
     for component in path.components() {
@@ -37,6 +53,8 @@ pub fn path_eq(left: &Path, right: &Path) -> bool {
 }
 
 pub fn starts_with_dir(path: &Path, base: &Path) -> bool {
+    let path = normalize(path);
+    let base = normalize(base);
     let path = path.to_string_lossy();
     let base = base.to_string_lossy();
     let prefix = if base.ends_with(std::path::MAIN_SEPARATOR) || base.ends_with('/') {
@@ -113,7 +131,7 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        if meta.file_type().is_symlink() || link_target(&next).is_some() {
+        if is_reparse(&next) {
             continue;
         }
         if meta.is_dir() {
@@ -136,16 +154,28 @@ fn fnv1a(bytes: &[u8], mut hash: u64) -> u64 {
 }
 
 pub fn tree_hash(dir: &Path) -> io::Result<u64> {
+    if is_reparse(dir) {
+        return Err(io::Error::other(format!(
+            "Refusing to hash a link as a directory: {}",
+            dir.display()
+        )));
+    }
     let mut files = Vec::new();
     walk_files(dir, &mut files)?;
-    files.sort();
+    let mut keyed: Vec<(String, PathBuf)> = files
+        .into_iter()
+        .map(|file| {
+            let rel = file
+                .strip_prefix(dir)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            (rel, file)
+        })
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hash: u64 = 0xcbf29ce484222325;
-    for file in &files {
-        let rel = file
-            .strip_prefix(dir)
-            .unwrap_or(file)
-            .to_string_lossy()
-            .replace('\\', "/");
+    for (rel, file) in &keyed {
         hash = fnv1a(rel.as_bytes(), hash);
         hash = fnv1a(&[0], hash);
         hash = fnv1a(&fs::read(file)?, hash);
@@ -154,6 +184,13 @@ pub fn tree_hash(dir: &Path) -> io::Result<u64> {
 }
 
 pub fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    if is_reparse(from) {
+        return Err(io::Error::other(format!(
+            "Refusing to copy a link as a directory: {}",
+            from.display()
+        )));
+    }
+    fs::create_dir_all(to)?;
     let mut files = Vec::new();
     walk_files(from, &mut files)?;
     for file in files {
@@ -181,7 +218,7 @@ pub fn escaping_links(root: &Path, dir: &Path) -> io::Result<Vec<PathBuf>> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        if meta.file_type().is_symlink() || link_target(&next).is_some() {
+        if is_reparse(&next) {
             match fs::canonicalize(&next) {
                 Ok(real) if real.starts_with(&base) => {
                     if real.is_dir() {
@@ -225,27 +262,47 @@ pub fn link_target(path: &Path) -> Option<PathBuf> {
     if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
         return None;
     }
-    junction::get_target(path).ok()
+    junction::get_target(path)
+        .ok()
+        .or_else(|| fs::read_link(path).ok())
+        .map(|target| normalize(&target))
 }
 
 #[cfg(unix)]
 pub fn link_target(path: &Path) -> Option<PathBuf> {
-    fs::read_link(path).ok()
+    fs::read_link(path).ok().map(|target| normalize(&target))
 }
 
 #[cfg(windows)]
-pub fn create_link(target: &Path, link: &Path) -> io::Result<()> {
+fn create_dir_link(target: &Path, link: &Path) -> io::Result<()> {
     junction::create(target, link).map_err(|e| context("create the link", link, e))
 }
 
 #[cfg(unix)]
-pub fn create_link(target: &Path, link: &Path) -> io::Result<()> {
+fn create_dir_link(target: &Path, link: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(target, link).map_err(|e| context("create the link", link, e))
+}
+
+pub fn create_link(target: &Path, link: &Path) -> io::Result<()> {
+    if !target.is_dir() {
+        return Err(io::Error::other(format!(
+            "Link target is not a directory: {}",
+            target.display()
+        )));
+    }
+    create_dir_link(target, link)
 }
 
 #[cfg(windows)]
 fn remove_link_only(path: &Path) -> io::Result<()> {
-    fs::remove_dir(path).map_err(|e| context("delete the link", path, e))
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    let meta = fs::symlink_metadata(path).map_err(|e| context("inspect the link", path, e))?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        fs::remove_dir(path).map_err(|e| context("delete the link", path, e))
+    } else {
+        fs::remove_file(path).map_err(|e| context("delete the link", path, e))
+    }
 }
 
 #[cfg(unix)]
@@ -257,7 +314,7 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
     if fs::symlink_metadata(path).is_err() {
         return Ok(());
     }
-    if link_target(path).is_some() {
+    if is_reparse(path) {
         return remove_link_only(path);
     }
     if !path.is_dir() {
@@ -266,7 +323,7 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
     for entry in fs::read_dir(path).map_err(|e| context("list the directory", path, e))? {
         let entry = entry.map_err(|e| context("read an entry of", path, e))?;
         let child = entry.path();
-        if link_target(&child).is_some() {
+        if is_reparse(&child) {
             remove_link_only(&child)?;
         } else if entry.file_type()?.is_dir() {
             remove_tree(&child)?;

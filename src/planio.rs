@@ -187,14 +187,9 @@ pub fn apply_plan(repo: &Path, path: &Path, dry: bool, decl: Option<&Path>) -> i
                 .entry(fs_ops::normalize(&w.dir))
                 .or_insert((engine::ReconcileKind::Copies, stale));
         } else {
-            let skills_kind = if w.copies {
-                engine::ReconcileKind::Copies
-            } else {
-                engine::ReconcileKind::Links
-            };
             allowed
                 .entry(fs_ops::normalize(&w.dir))
-                .or_insert((skills_kind, stale));
+                .or_insert((w.skills_kind(), stale));
             if let Some(c) = &w.commands_dir {
                 allowed
                     .entry(fs_ops::normalize(c))
