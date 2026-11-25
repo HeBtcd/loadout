@@ -9,7 +9,10 @@
       }
     },
     "amp": {
-      "skills": ".agents/skills"
+      "skills": ".agents/skills",
+      "detect": {
+        "bins": ["amp"]
+      }
     },
     "claude": {
       "skills": ".claude/skills",
@@ -28,6 +31,10 @@
       "instructions": [
         ".claude/CLAUDE.md"
       ],
+      "detect": {
+        "paths": [".claude.json"],
+        "bins": ["claude"]
+      },
       "project": {
         "skills": ".claude/skills",
         "rules": {
@@ -59,6 +66,9 @@
       "instructions": [
         ".codex/AGENTS.md"
       ],
+      "detect": {
+        "bins": ["codex"]
+      },
       "project": {
         "instructions": [
           "AGENTS.md"
@@ -94,6 +104,9 @@
         "dir": ".cursor/rules",
         "ext": ".mdc"
       },
+      "detect": {
+        "bins": ["cursor"]
+      },
       "project": {
         "rules": {
           "dir": ".cursor/rules",
@@ -109,6 +122,9 @@
       "rules": {
         "dir": ".devin/rules",
         "ext": ".md"
+      },
+      "detect": {
+        "bins": ["devin"]
       }
     },
     "gemini": {
@@ -116,6 +132,9 @@
       "instructions": [
         ".gemini/GEMINI.md"
       ],
+      "detect": {
+        "bins": ["gemini"]
+      },
       "project": {
         "instructions": [
           "GEMINI.md"
@@ -126,7 +145,10 @@
       "skills": ".github/skills"
     },
     "goose": {
-      "skills": ".agents/skills"
+      "skills": ".agents/skills",
+      "detect": {
+        "bins": ["goose"]
+      }
     },
     "grok": {
       "skills": ".grok/skills",
@@ -147,6 +169,9 @@
       "rules": {
         "dir": ".kiro/steering",
         "ext": ".md"
+      },
+      "detect": {
+        "bins": ["kiro-cli"]
       }
     },
     "opencode": {
@@ -158,6 +183,9 @@
       "agents": {
         "dir": ".config/opencode/agents",
         "ext": ".md"
+      },
+      "detect": {
+        "bins": ["opencode"]
       },
       "project": {
         "skills": ".opencode/skills",
@@ -183,10 +211,16 @@
       "rules": {
         "dir": ".windsurf/rules",
         "ext": ".md"
+      },
+      "detect": {
+        "bins": ["windsurf"]
       }
     },
     "zed": {
-      "skills": ".agents/skills"
+      "skills": ".agents/skills",
+      "detect": {
+        "bins": ["zed"]
+      }
     }
   }
 }

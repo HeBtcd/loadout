@@ -167,7 +167,12 @@ fn parse_select(raws: Vec<String>, name: &str) -> io::Result<Vec<Select>> {
     Ok(select)
 }
 
-pub const DEFAULT_WINDOW: &str = ".agents/skills";
+#[derive(Clone, Default)]
+pub struct HostEnv {
+    pub home: Option<PathBuf>,
+    pub path_dirs: Vec<PathBuf>,
+    pub pathext: Vec<String>,
+}
 
 #[derive(Clone)]
 pub enum CommandsDir {
@@ -496,34 +501,31 @@ fn parse_harnesses(text: &str) -> io::Result<BTreeMap<String, Harness>> {
     Ok(out)
 }
 
-pub(crate) fn home_dir() -> Option<PathBuf> {
-    let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    std::env::var_os(key).map(PathBuf::from)
-}
-
-pub fn load_harnesses(repo: &Path, needed: bool) -> Harnesses {
-    let repo_file = repo.join("harnesses.json");
-    let home_file = home_dir().map(|home| home.join(".agents").join("harnesses.json"));
-    let path = if repo_file.exists() {
-        Some(repo_file)
-    } else {
-        home_file.filter(|path| path.exists())
-    };
-    let Some(path) = path else {
-        return if needed {
-            Harnesses::Error(
-                "harnesses.json not found; generate it with the harness-map skill".to_owned(),
-            )
-        } else {
-            Harnesses::Unused
-        };
+pub fn load_harnesses(repo: &Path, explicit: Option<&Path>, needed: bool) -> Harnesses {
+    let path = match explicit {
+        Some(path) => path.to_path_buf(),
+        None => {
+            let repo_file = repo.join("harnesses.json");
+            if repo_file.exists() {
+                repo_file
+            } else {
+                return if needed {
+                    Harnesses::Error(
+                        "harnesses.json not found; generate it with the harness-map skill"
+                            .to_owned(),
+                    )
+                } else {
+                    Harnesses::Unused
+                };
+            }
+        }
     };
     let parsed = fs_ops::read_text(&path)
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))
         .and_then(|text| parse_harnesses(&text).map_err(|e| e.to_string()));
     match parsed {
         Ok(harnesses) => Harnesses::Ready(harnesses),
-        Err(e) if needed => Harnesses::Error(e),
+        Err(e) if needed || explicit.is_some() => Harnesses::Error(e),
         Err(_) => Harnesses::Unused,
     }
 }

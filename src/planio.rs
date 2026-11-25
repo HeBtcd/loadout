@@ -103,8 +103,13 @@ fn manifests(spec: &config::Source) -> Vec<Value> {
     out
 }
 
-pub fn plan_doc(repo: &Path, decl: Option<&Path>) -> io::Result<Doc> {
-    let (_, declared, plan, _) = ops::load(repo, decl)?;
+pub fn plan_doc(
+    repo: &Path,
+    decl: Option<&Path>,
+    harnesses_path: Option<&Path>,
+    env: &config::HostEnv,
+) -> io::Result<Doc> {
+    let (_, declared, plan, _) = ops::load(repo, decl, harnesses_path, env)?;
     let fatal = plan.has_fatal();
     let text = serde_json::to_string(&json!({
         "version": 1,
@@ -116,7 +121,14 @@ pub fn plan_doc(repo: &Path, decl: Option<&Path>) -> io::Result<Doc> {
     Ok(Doc { text, fatal })
 }
 
-pub fn apply_plan(repo: &Path, path: &Path, dry: bool, decl: Option<&Path>) -> io::Result<Report> {
+pub fn apply_plan(
+    repo: &Path,
+    path: &Path,
+    dry: bool,
+    decl: Option<&Path>,
+    harnesses_path: Option<&Path>,
+    env: &config::HostEnv,
+) -> io::Result<Report> {
     let text = if path.as_os_str() == "-" {
         let mut text = String::new();
         io::Read::read_to_string(&mut io::stdin(), &mut text)?;
@@ -171,7 +183,7 @@ pub fn apply_plan(repo: &Path, path: &Path, dry: bool, decl: Option<&Path>) -> i
     let text = decl_text(repo, decl)?
         .ok_or_else(|| io::Error::other(format!("No setup.json in {}.", repo.display())))?;
     let config = Config::parse(&text, repo)?;
-    let harnesses = config::load_harnesses(repo, config.needs_harnesses());
+    let harnesses = config::load_harnesses(repo, harnesses_path, config.needs_harnesses());
     if let config::Harnesses::Error(msg) = &harnesses {
         plan.diagnostics.push(Diagnostic::fatal(msg.clone()));
         return Ok(Report {
@@ -180,7 +192,7 @@ pub fn apply_plan(repo: &Path, path: &Path, dry: bool, decl: Option<&Path>) -> i
         });
     }
     let (expected, mut expect_diags) =
-        engine::observe_declared_windows(&config, repo, &harnesses);
+        engine::observe_declared_windows(&config, repo, &harnesses, env);
     let dirs_of = |ws: &[engine::Window]| {
         ws.iter()
             .map(|w| {
@@ -293,13 +305,25 @@ pub fn fetch(repo: &Path, decl: Option<&Path>) -> io::Result<Vec<Diagnostic>> {
     engine::fetch(&config)
 }
 
-pub fn observe_json(repo: &Path, decl: Option<&Path>) -> io::Result<Doc> {
+pub fn observe_json(
+    repo: &Path,
+    decl: Option<&Path>,
+    harnesses_path: Option<&Path>,
+    env: &config::HostEnv,
+) -> io::Result<Doc> {
     let text = decl_text(repo, decl)?
         .ok_or_else(|| io::Error::other(format!("No setup.json in {}.", repo.display())))?;
     let config = Config::parse(&text, repo)?;
-    let harnesses = config::load_harnesses(repo, config.needs_harnesses());
+    let harnesses = config::load_harnesses(repo, harnesses_path, config.needs_harnesses());
     let (declared, mut declared_diags) =
-        engine::observe_declared_windows(&config, repo, &harnesses);
+        engine::observe_declared_windows(&config, repo, &harnesses, env);
+    if harnesses_path.is_some() {
+        if let config::Harnesses::Error(msg) = &harnesses {
+            if !declared_diags.iter().any(|d| d.msg == *msg) {
+                declared_diags.push(Diagnostic::fatal(msg.clone()));
+            }
+        }
+    }
     let state = load_state(repo)?;
     let retired = retire(&declared, &state);
     let all_windows = engine::append_retired_windows(declared, &retired, &mut declared_diags);

@@ -183,6 +183,14 @@ pub fn content_hash(bytes: &[u8]) -> u64 {
 
 pub const MANAGED: &str = ".agents-managed.json";
 
+pub(crate) fn ledger_path(dir: &Path, repo: &Path) -> PathBuf {
+    if fs_ops::path_eq(dir, repo) {
+        repo.join(".agents").join("root-managed.json")
+    } else {
+        dir.join(MANAGED)
+    }
+}
+
 pub(crate) fn read_managed(text: &str) -> Result<BTreeMap<String, u64>, String> {
     let raw: BTreeMap<String, String> =
         serde_json::from_str(text).map_err(|e| format!("{MANAGED} is not valid JSON: {e}"))?;
@@ -993,10 +1001,6 @@ fn reconcile(
     (changes, foreign, shadowed)
 }
 
-pub fn commands_dir(skills_dir: &Path) -> PathBuf {
-    named_commands_dir(skills_dir, "commands")
-}
-
 pub(crate) fn named_commands_dir(skills_dir: &Path, name: &str) -> PathBuf {
     match (skills_dir.file_name(), skills_dir.parent()) {
         (Some(n), Some(parent)) if n == "skills" => parent.join(name),
@@ -1283,7 +1287,7 @@ pub(crate) fn scan_source(spec: &config::Source) -> io::Result<SourceScan> {
     let selection = resolve_select(&spec.name, &spec.select, &tree)?;
     for path in &selection.unmatched {
         diagnostics.push(Diagnostic::fatal(format!(
-            "Select resolves to no Skills or commands: {} at {path}",
+            "Select resolves to no entries: {} at {path}",
             spec.name
         )));
     }
@@ -1470,12 +1474,12 @@ fn observe_sources(config: &Config) -> io::Result<Vec<SourceScan>> {
     })
 }
 
-fn read_dir_sparse(dir: &Path, leaves: &BTreeSet<String>) -> io::Result<Observed> {
+fn read_dir_sparse(dir: &Path, repo: &Path, leaves: &BTreeSet<String>) -> io::Result<Observed> {
     let mut observed = Observed::default();
     if !dir.is_dir() {
         return Ok(observed);
     }
-    observed.managed = managed_at(&dir.join(MANAGED))?;
+    observed.managed = managed_at(&ledger_path(dir, repo))?;
     let mut names = leaves.clone();
     names.extend(observed.managed.keys().cloned());
     for name in names {
@@ -1500,12 +1504,12 @@ fn read_dir_sparse(dir: &Path, leaves: &BTreeSet<String>) -> io::Result<Observed
     Ok(observed)
 }
 
-fn read_dir(dir: &Path, kind: ReconcileKind) -> io::Result<Observed> {
+fn read_dir(dir: &Path, repo: &Path, kind: ReconcileKind) -> io::Result<Observed> {
     let mut observed = Observed::default();
     if !dir.is_dir() {
         return Ok(observed);
     }
-    observed.managed = managed_at(&dir.join(MANAGED))?;
+    observed.managed = managed_at(&ledger_path(dir, repo))?;
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         let name = path
@@ -1550,31 +1554,11 @@ pub fn observe_declared_windows(
     config: &Config,
     repo: &Path,
     harnesses: &config::Harnesses,
+    env: &config::HostEnv,
 ) -> (Vec<Window>, Vec<Diagnostic>) {
     let mut diagnostics = Vec::new();
     let set = |names: &[String]| names.iter().cloned().collect::<BTreeSet<String>>();
-    let mut out = Vec::new();
-    if config.fanout.is_empty() && config.discover == config::Discovery::Off {
-        let dir = fs_ops::normalize(&repo.join(config::DEFAULT_WINDOW));
-        let mut channels = BTreeMap::new();
-        channels.insert(
-            DirChannel::Commands,
-            ChannelTarget {
-                dir: commands_dir(&dir),
-                ext: config::Ext::markdown(),
-            },
-        );
-        out.push(Window {
-            dir: Some(dir),
-            channels,
-            instructions: Vec::new(),
-            kind: WindowKind::Declared {
-                only: BTreeSet::new(),
-                exclude: BTreeSet::new(),
-            },
-            copies: false,
-        });
-    }
+    let mut out: Vec<Window> = Vec::new();
     let mut harness_error_reported = false;
     let mut discovered_fanout = Vec::new();
     if config.discover != config::Discovery::Off {
@@ -1604,7 +1588,6 @@ pub fn observe_declared_windows(
                     }
                 }
             }
-            let home = config::home_dir();
             let admitted = |id: &str| match &config.discover {
                 config::Discovery::All => true,
                 config::Discovery::Only(names) => names.iter().any(|n| n == id),
@@ -1626,12 +1609,12 @@ pub fn observe_declared_windows(
                     .detect
                     .paths
                     .iter()
-                    .any(|rel| home.as_ref().is_some_and(|h| h.join(rel.path()).exists()))
+                    .any(|rel| env.home.as_ref().is_some_and(|h| h.join(rel.path()).exists()))
                     || harness
                         .detect
                         .bins
                         .iter()
-                        .any(|bin| fs_ops::bin_on_path(bin));
+                        .any(|bin| fs_ops::bin_on_path(bin, &env.path_dirs, &env.pathext));
                 if detected {
                     discovered_fanout.push(config::Fanout {
                         address: config::FanoutAddress::Target {
@@ -1652,7 +1635,7 @@ pub fn observe_declared_windows(
         let only = set(&entry.only);
         let exclude = set(&entry.exclude);
         let window = match &entry.address {
-            config::FanoutAddress::Path(raw) => match expand(raw, repo) {
+            config::FanoutAddress::Path(raw) => match expand(raw, repo, env.home.as_deref()) {
                 Ok(path) => {
                     if let config::Harnesses::Ready(table) = harnesses {
                         if table.contains_key(raw.as_str()) {
@@ -1724,8 +1707,8 @@ pub fn observe_declared_windows(
                     continue;
                 };
                 let root = match base {
-                    config::Base::Home => match config::home_dir() {
-                        Some(home) => home,
+                    config::Base::Home => match env.home.as_ref() {
+                        Some(home) => home.clone(),
                         None => {
                             diagnostics.push(Diagnostic::fatal(
                                 "Cannot resolve the home directory for a target fanout",
@@ -2051,15 +2034,15 @@ pub fn observe(
             }
             WindowKind::Retired => {
                 if let Some(dir) = &window.dir {
-                    dirs.insert(dir.clone(), read_dir(dir, window.skills_kind())?);
+                    dirs.insert(dir.clone(), read_dir(dir, repo, window.skills_kind())?);
                 }
             }
             WindowKind::Declared { .. } => {
                 if let Some(dir) = &window.dir {
-                    dirs.insert(dir.clone(), read_dir(dir, window.skills_kind())?);
+                    dirs.insert(dir.clone(), read_dir(dir, repo, window.skills_kind())?);
                 }
                 for dir in window.managed_copy_dirs() {
-                    dirs.insert(dir.clone(), read_dir(&dir, ReconcileKind::Copies)?);
+                    dirs.insert(dir.clone(), read_dir(&dir, repo, ReconcileKind::Copies)?);
                 }
                 for file in &window.instructions {
                     if let (Some(parent), Some(leaf)) = (file.parent(), file.file_name()) {
@@ -2074,12 +2057,15 @@ pub fn observe(
     }
     for (parent, names) in instruction_leaves {
         if !dirs.contains_key(&parent) {
-            dirs.insert(parent.clone(), read_dir_sparse(&parent, &names)?);
+            dirs.insert(parent.clone(), read_dir_sparse(&parent, repo, &names)?);
         }
     }
     for dir in retired_copy_dirs {
         if !dirs.contains_key(&dir) {
-            dirs.insert(dir.clone(), read_dir_sparse(&dir, &BTreeSet::new())?);
+            dirs.insert(
+                dir.clone(),
+                read_dir_sparse(&dir, repo, &BTreeSet::new())?,
+            );
         }
     }
     Ok(Observations {
@@ -2193,10 +2179,11 @@ pub(crate) fn prepare_source(
 }
 pub struct CheckedPlan<'a> {
     plan: &'a Plan,
+    repo: &'a Path,
 }
 
 pub fn check<'a>(
-    repo: &Path,
+    repo: &'a Path,
     plan: &'a Plan,
     config: &Config,
     prior_roots: &[PathBuf],
@@ -2210,11 +2197,11 @@ pub fn check<'a>(
         .collect();
     let mut reconciles = Vec::with_capacity(plan.reconciles.len());
     for reconcile in &plan.reconciles {
-        let ledger_path = reconcile.dir.join(MANAGED);
-        let ledger = if fs_ops::is_reparse(&ledger_path) {
+        let marker_path = ledger_path(&reconcile.dir, repo);
+        let ledger = if fs_ops::is_reparse(&marker_path) {
             BTreeMap::new()
         } else {
-            managed_at(&ledger_path)?
+            managed_at(&marker_path)?
         };
         let ledger_live = ledger
             .keys()
@@ -2295,11 +2282,12 @@ pub fn check<'a>(
     }
     let facts = PlanFacts { roots, reconciles };
     validate(plan, &facts).map_err(io::Error::other)?;
-    Ok(CheckedPlan { plan })
+    Ok(CheckedPlan { plan, repo })
 }
 
 pub fn apply(checked: CheckedPlan<'_>) -> io::Result<()> {
     let plan = checked.plan;
+    let repo = checked.repo;
     for reconcile in &plan.reconciles {
         if fs_ops::is_reparse(&reconcile.dir) {
             return Err(io::Error::other(format!(
@@ -2354,8 +2342,11 @@ pub fn apply(checked: CheckedPlan<'_>) -> io::Result<()> {
                 }
             }
         }
-        let marker = reconcile.dir.join(MANAGED);
+        let marker = ledger_path(&reconcile.dir, repo);
         if reconcile.kind == ReconcileKind::Copies && !reconcile.marker.is_empty() {
+            if let Some(parent) = marker.parent() {
+                fs::create_dir_all(parent)?;
+            }
             fs_ops::write_text(&marker, &write_managed(&reconcile.marker))?;
         } else if !fs_ops::is_reparse(&marker) {
             if let Err(e) = fs::remove_file(&marker) {
@@ -2368,19 +2359,15 @@ pub fn apply(checked: CheckedPlan<'_>) -> io::Result<()> {
     Ok(())
 }
 
-pub fn expand(entry: &str, repo: &Path) -> io::Result<PathBuf> {
+pub fn expand(entry: &str, repo: &Path, home: Option<&Path>) -> io::Result<PathBuf> {
     let expanded = entry.replace("{repo}", &repo.to_string_lossy());
     if let Some(rest) = expanded
         .strip_prefix("~/")
         .or_else(|| expanded.strip_prefix("~\\"))
     {
-        let home = if cfg!(windows) {
-            std::env::var("USERPROFILE")
-        } else {
-            std::env::var("HOME")
-        }
-        .map_err(|_| io::Error::other("Cannot resolve the home directory"))?;
-        return Ok(fs_ops::normalize(&Path::new(&home).join(rest)));
+        let home = home
+            .ok_or_else(|| io::Error::other("Cannot resolve the home directory"))?;
+        return Ok(fs_ops::normalize(&home.join(rest)));
     }
     let path = Path::new(&expanded);
     Ok(if path.is_absolute() {
