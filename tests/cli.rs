@@ -292,6 +292,10 @@ fn unknown_or_incomplete_arguments_exit_two() {
         &["--dry-run"][..],
         &["apply-plan"][..],
         &["apply", "--decl"][..],
+        &["apply", "--home"][..],
+        &["apply", "--harnesses"][..],
+        &["-V", "--home", "custom-home"][..],
+        &["-V", "--harnesses", "harnesses.json"][..],
     ] {
         let out = loadout(&fix.repo(), args);
         assert_eq!(out.code, 2, "args {args:?} -> {}", out.stdout);
@@ -486,13 +490,21 @@ fn installing_links_skills_and_copies_commands() {
 }
 
 #[test]
-fn the_default_window_is_agents() {
-    let fix = Fixture::new("default-window");
+fn empty_fanout_writes_nothing_and_retires_prior_windows() {
+    let fix = Fixture::new("empty-fanout");
     source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(is_link(&fix.path("home/.claude/skills/alpha")));
+
     fix.setup(json!({"sources": {"v": {"path": "vendor", "select": ["*"]}}}));
     applied(&loadout(&fix.repo(), &["apply"]));
-    assert!(is_link(&fix.path("repo/.agents/skills/alpha")));
-    assert!(fix.path("repo/.agents/commands/review.md").is_file());
+    assert!(fix.gone("repo/.agents/skills/alpha"));
+    assert!(fix.gone("repo/.agents/commands/review.md"));
+    assert!(fix.gone("home/.claude/skills/alpha"));
 }
 
 #[test]
@@ -588,11 +600,11 @@ fn an_unmatched_select_is_a_fatal_refusal() {
     assert_eq!(plan.code, 1);
     assert!(msgs(&doc(&plan)["plan"])
         .iter()
-        .any(|m| m.contains("Select resolves to no Skills or commands")));
+        .any(|m| m.contains("Select resolves to no entries")));
     let j = refused(&loadout(&fix.repo(), &["apply"]));
     assert!(msgs(&j)
         .iter()
-        .any(|m| m.contains("Select resolves to no Skills or commands")));
+        .any(|m| m.contains("Select resolves to no entries")));
     assert!(fix.gone("home/.claude"));
 }
 
@@ -1518,10 +1530,20 @@ fn project_instructions_land_at_the_repo_root_with_a_ledger() {
     applied(&loadout(&fix.repo(), &["apply"]));
     let source = fs::read(fix.path("repo/vendor/instructions/AGENTS.md")).unwrap();
     assert_eq!(fs::read(fix.path("repo/CLAUDE.md")).unwrap(), source);
-    let ledger: Value =
-        serde_json::from_str(&fs::read_to_string(fix.path("repo/.agents-managed.json")).unwrap())
-            .unwrap();
+    assert!(fix.gone("repo/.agents-managed.json"));
+    let ledger: Value = serde_json::from_str(
+        &fs::read_to_string(fix.path("repo/.agents/root-managed.json")).unwrap(),
+    )
+    .unwrap();
     assert!(ledger["CLAUDE.md"].is_string());
+
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["instructions"]}},
+        "fanout": []
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(fix.gone("repo/CLAUDE.md"));
+    assert!(fix.gone("repo/.agents/root-managed.json"));
 }
 
 #[test]
@@ -1829,4 +1851,101 @@ fn strict_schema_rejects_unknown_keys_and_path_base() {
     }));
     applied(&loadout(&fix.repo(), &["apply"]));
     assert!(is_link(&fix.path("repo/out/skills/alpha")));
+}
+
+#[test]
+fn explicit_home_and_harnesses_flags_override_environment() {
+    let fix = Fixture::new("explicit-home-harnesses");
+    source_tree(&fix);
+    let custom_map = fix.write("external/map.json", include_str!("fixtures/harnesses.json"));
+    let custom_home = fix.path("custom-home");
+    fs::create_dir_all(&custom_home).unwrap();
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    fs::remove_file(fix.path("repo/harnesses.json")).unwrap();
+
+    let raw = Command::new(BIN)
+        .args([
+            "--repo",
+            fix.repo().to_str().unwrap(),
+            "--home",
+            custom_home.to_str().unwrap(),
+            "--harnesses",
+            custom_map.to_str().unwrap(),
+            "apply",
+        ])
+        .env("HOME", fix.path("env-home-ignored"))
+        .env("USERPROFILE", fix.path("env-home-ignored"))
+        .output()
+        .expect("run loadout with explicit flags");
+    let out = Out {
+        code: raw.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&raw.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&raw.stderr).into_owned(),
+    };
+    applied(&out);
+    assert!(is_link(&custom_home.join(".claude/skills/alpha")));
+    assert!(fix.gone("env-home-ignored/.claude"));
+}
+
+#[test]
+fn no_implicit_home_harnesses_fallback() {
+    let fix = Fixture::new("no-global-harnesses");
+    source_tree(&fix);
+    let global_map = fix.write("home/.agents/harnesses.json", include_str!("fixtures/harnesses.json"));
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    fs::remove_file(fix.path("repo/harnesses.json")).unwrap();
+
+    let j = refused(&loadout(&fix.repo(), &["apply"]));
+    assert!(msgs(&j)
+        .iter()
+        .any(|m| m.contains("harnesses.json not found")));
+
+    applied(&loadout(
+        &fix.repo(),
+        &["apply", "--harnesses", global_map.to_str().unwrap()],
+    ));
+    assert!(is_link(&fix.path("home/.claude/skills/alpha")));
+}
+
+#[test]
+fn discovery_works_against_real_harnesses_fixture() {
+    let fix = Fixture::new("discover-real-fixture");
+    source_tree(&fix);
+    let bin_name = if cfg!(windows) {
+        "bin/claude.exe"
+    } else {
+        "bin/claude"
+    };
+    fix.write(bin_name, "");
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "discover": true
+    }));
+
+    let raw = Command::new(BIN)
+        .args([
+            "--repo",
+            fix.repo().to_str().unwrap(),
+            "--home",
+            fix.path("home").to_str().unwrap(),
+            "apply",
+        ])
+        .env("PATH", fix.path("bin"))
+        .output()
+        .expect("run loadout discover with isolated PATH");
+    let out = Out {
+        code: raw.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&raw.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&raw.stderr).into_owned(),
+    };
+    applied(&out);
+    assert!(is_link(&fix.path("home/.claude/skills/alpha")));
+    assert!(fix.gone("home/.cursor"));
+    assert!(fix.gone("home/.config/opencode"));
 }

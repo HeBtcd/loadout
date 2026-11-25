@@ -16,19 +16,15 @@ fn strip_verbatim(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-pub fn bin_on_path(name: &str) -> bool {
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    let exts: Vec<String> = if cfg!(windows) {
-        std::env::var("PATHEXT")
-            .map(|raw| raw.split(';').map(str::to_owned).collect())
-            .unwrap_or_else(|_| vec![".EXE".to_owned(), ".BAT".to_owned(), ".CMD".to_owned()])
+pub fn bin_on_path(name: &str, path_dirs: &[PathBuf], pathext: &[String]) -> bool {
+    let single = [String::new()];
+    let exts: &[String] = if pathext.is_empty() {
+        &single
     } else {
-        vec![String::new()]
+        pathext
     };
-    for dir in std::env::split_paths(&paths) {
-        for ext in &exts {
+    for dir in path_dirs {
+        for ext in exts {
             if dir.join(format!("{name}{ext}")).is_file() {
                 return true;
             }

@@ -26,8 +26,14 @@ impl Report {
     }
 }
 
-pub fn run_session(repo: &Path, dry: bool, decl: Option<&Path>) -> io::Result<Report> {
-    let (config, declared, plan, prior_roots) = load(repo, decl)?;
+pub fn run_session(
+    repo: &Path,
+    dry: bool,
+    decl: Option<&Path>,
+    harnesses_path: Option<&Path>,
+    env: &config::HostEnv,
+) -> io::Result<Report> {
+    let (config, declared, plan, prior_roots) = load(repo, decl, harnesses_path, env)?;
     let outcome = match (dry, plan.has_fatal()) {
         (true, _) => Outcome::Planned,
         (false, true) => Outcome::Refused,
@@ -51,14 +57,23 @@ pub(crate) fn roots(repo: &Path, config: &Config) -> Vec<PathBuf> {
 pub fn load(
     repo: &Path,
     decl: Option<&Path>,
+    harnesses_path: Option<&Path>,
+    env: &config::HostEnv,
 ) -> io::Result<(Config, Vec<engine::Window>, Plan, Vec<PathBuf>)> {
     let text = decl_text(repo, decl)?
         .ok_or_else(|| io::Error::other(format!("No setup.json in {}.", repo.display())))?;
     let config = Config::parse(&text, repo)?;
-    let harnesses = config::load_harnesses(repo, config.needs_harnesses());
+    let harnesses = config::load_harnesses(repo, harnesses_path, config.needs_harnesses());
     let fetch_diagnostics = engine::fetch(&config)?;
     let (declared, mut declared_diags) =
-        engine::observe_declared_windows(&config, repo, &harnesses);
+        engine::observe_declared_windows(&config, repo, &harnesses, env);
+    if harnesses_path.is_some() {
+        if let config::Harnesses::Error(msg) = &harnesses {
+            if !declared_diags.iter().any(|d| d.msg == *msg) {
+                declared_diags.push(engine::Diagnostic::fatal(msg.clone()));
+            }
+        }
+    }
     let state = load_state(repo)?;
     let retired = retire(&declared, &state);
     let all_windows =
