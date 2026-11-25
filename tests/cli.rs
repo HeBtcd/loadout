@@ -163,6 +163,16 @@ fn copy_channel_tree(fix: &Fixture) {
     fix.write("repo/vendor/instructions/AGENTS.md", "agent instructions\n");
 }
 
+fn agents_tree(fix: &Fixture) {
+    fs::create_dir_all(fix.path("repo/vendor/agents")).unwrap();
+    fs::write(
+        fix.path("repo/vendor/agents/reviewer.md"),
+        "agent bytes
+",
+    )
+    .unwrap();
+}
+
 #[cfg(windows)]
 fn is_link(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -1558,4 +1568,117 @@ fn machine_base_remains_the_default() {
     applied(&loadout(&fix.repo(), &["apply"]));
     assert!(is_link(&fix.path("home/.claude/skills/alpha")));
     assert!(fix.gone("repo/.claude"));
+}
+
+#[test]
+fn agents_fanout_lands_copies_in_the_agents_directory() {
+    let fix = Fixture::new("agents-fanout");
+    agents_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["agents"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    let copied = fix.path("home/.claude/agents/reviewer.md");
+    assert!(copied.is_file() && !is_link(&copied));
+    assert_eq!(
+        fs::read_to_string(copied).unwrap(),
+        "agent bytes
+"
+    );
+    let ledger: Value = serde_json::from_str(
+        &fs::read_to_string(fix.path("home/.claude/agents/.agents-managed.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(ledger["reviewer.md"].is_string());
+}
+
+#[test]
+fn a_foreign_file_in_an_agents_directory_is_never_touched() {
+    let fix = Fixture::new("agents-foreign");
+    agents_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["agents"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    let foreign = fix.path("home/.claude/agents/mine.md");
+    fs::write(
+        &foreign,
+        "my own agent
+",
+    )
+    .unwrap();
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert_eq!(
+        fs::read_to_string(&foreign).unwrap(),
+        "my own agent
+"
+    );
+    let ledger: Value = serde_json::from_str(
+        &fs::read_to_string(fix.path("home/.claude/agents/.agents-managed.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(ledger["mine.md"].is_null());
+}
+
+#[test]
+fn agents_drift_is_overwritten_on_the_next_apply() {
+    let fix = Fixture::new("agents-drift");
+    agents_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["agents"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    let copied = fix.path("home/.claude/agents/reviewer.md");
+    fs::write(
+        &copied,
+        "user edit
+",
+    )
+    .unwrap();
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert_eq!(
+        fs::read_to_string(&copied).unwrap(),
+        "agent bytes
+"
+    );
+}
+
+#[test]
+fn agents_retire_when_the_window_leaves_the_declaration() {
+    let fix = Fixture::new("agents-retire");
+    agents_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["agents"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(fix.path("home/.claude/agents/reviewer.md").is_file());
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["agents"]}},
+        "fanout": []
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(fix.gone("home/.claude/agents/reviewer.md"));
+}
+
+#[test]
+fn project_agents_land_in_the_repo() {
+    let fix = Fixture::new("agents-project");
+    agents_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["agents"]}},
+        "fanout": [{"target": "claude", "base": "repo"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    let copied = fix.path("repo/.claude/agents/reviewer.md");
+    assert!(copied.is_file() && !is_link(&copied));
+    assert_eq!(
+        fs::read_to_string(copied).unwrap(),
+        "agent bytes
+"
+    );
+    assert!(fix.gone("home/.claude/agents/reviewer.md"));
 }

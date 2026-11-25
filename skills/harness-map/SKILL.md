@@ -17,13 +17,13 @@ Produce exactly these target keys: `agents`, `amp`, `cline`, `claude`, `codex`, 
 
 Use these official documentation locations as the evidence base. Fetch the current pages; do not rely on cached summaries, examples in third-party posts, or inference from another harness.
 
-- Claude: https://code.claude.com/docs/en/claude-directory , https://code.claude.com/docs/en/memory , https://code.claude.com/docs/en/mcp
+- Claude: https://code.claude.com/docs/en/claude-directory , https://code.claude.com/docs/en/memory , https://code.claude.com/docs/en/mcp , https://code.claude.com/docs/en/sub-agents
 - Cursor: https://cursor.com/docs/customize-cursor , https://cursor.com/docs/context/rules , https://cursor.com/docs/context/model-context-protocol
 - Windsurf and Devin: https://docs.devin.ai/windsurf/plugins/cascade/memories , https://docs.devin.ai/windsurf/plugins/cascade/rules , https://docs.devin.ai/windsurf/plugins/cascade/workflows , https://docs.devin.ai/cli/extensibility/overview , https://docs.devin.ai/cli/skills/overview , https://docs.devin.ai/cli/rules , https://docs.devin.ai/cli/mcp/configuration
 - Codex: https://developers.openai.com/codex/cli/agents-md , https://developers.openai.com/codex/cli/config , https://learn.chatgpt.com/docs/build-skills
 - Gemini: https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/skills.md , https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/custom-commands.md , https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/gemini-md.md , https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/settings.md
 - Copilot: https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/add-custom-instructions/add-repository-instructions , https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-agent-skills
-- opencode: https://opencode.ai/docs/skills , https://opencode.ai/docs/commands/ , https://opencode.ai/docs/rules/ , https://opencode.ai/docs/mcp-servers
+- opencode: https://opencode.ai/docs/skills , https://opencode.ai/docs/commands/ , https://opencode.ai/docs/rules/ , https://opencode.ai/docs/mcp-servers , https://opencode.ai/docs/agents/
 - Amp: https://ampcode.com/docs/customize/skills , https://ampcode.com/docs/agents-md , https://ampcode.com/docs/mcp
 - Cline: https://docs.cline.bot/getting-started/config , https://docs.cline.bot/customization/cline-rules , https://docs.cline.bot/customization/skills
 - goose: https://block.github.io/goose/docs/guides/context-files , https://block.github.io/goose/docs/guides/context-engineering/skills , https://github.com/block/goose/blob/main/documentation/docs/guides/config-files.md
@@ -39,10 +39,10 @@ Use these official documentation locations as the evidence base. Fetch the curre
 1. Treat vendor documentation as evidence only for the harness it describes. Shared specifications may support a location but never override a vendor-specific read path.
 2. Prefer vendor-native locations over compatibility locations. Prefer current locations over legacy or deprecated locations.
 3. Record paths relative to the fanout base. Dotdir-backed locations therefore begin with a dot, such as `.claude/skills`.
-4. Fill only these slots: `skills`, `commands`, `rules`, `instructions`.
+4. Fill only these slots: `skills`, `commands`, `rules`, `agents`, `instructions`.
 5. Omit a slot when the harness does not read that channel. An empty instructions result is represented by omission.
 6. `skills` is the directory whose immediate children are skill directories.
-7. `commands` and `rules` are objects containing `dir` and `ext`. `ext` is the exact extension the harness reads in that directory and must start with a dot. Source markdown bytes are copied unchanged; only the final extension is replaced.
+7. `commands`, `rules`, and `agents` are objects containing `dir` and `ext`. `ext` is the exact extension the harness reads in that directory and must start with a dot. Source markdown bytes are copied unchanged; only the final extension is replaced. `agents` is the directory whose markdown files the harness loads as subagent definitions; omit it when the harness has no file-based subagent contract or when the format is not byte-compatible markdown.
 8. Omit a commands slot when the harness command format is not byte-compatible with markdown content. A format requiring another syntax or required structural keys is not a copy target.
 9. `instructions` lists only files the harness actually reads. Do not list project-root files that are not relative to a dotdir-backed fanout location when the fanout base would make the write incorrect. Do not list merely conventional or compatibility locations.
 10. When evidence is incomplete or contradictory, omit the slot. Absence is recoverable because a later regeneration can add it; wrong writes are not recoverable.
