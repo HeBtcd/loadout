@@ -476,6 +476,17 @@ impl Window {
         out.into_iter().collect()
     }
 
+    pub fn managed_copy_dirs(&self) -> Vec<PathBuf> {
+        let mut out = BTreeSet::new();
+        if let Some(dir) = &self.commands_dir {
+            out.insert(dir.clone());
+        }
+        if let Some(dir) = &self.rules_dir {
+            out.insert(dir.clone());
+        }
+        out.into_iter().collect()
+    }
+
     pub fn copy_dirs_with_skills(&self) -> Vec<PathBuf> {
         let mut out: BTreeSet<PathBuf> = self.copy_dirs().into_iter().collect();
         if self.copies {
@@ -717,6 +728,8 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
     roots.extend(observed.prior_roots.iter().cloned());
     let owns = move |target: &Path| in_roots(target, &roots);
     let mut reconciles = Vec::new();
+    let mut all_jobs = Vec::new();
+    let mut instruction_wanted: BTreeMap<PathBuf, BTreeMap<String, Wanted>> = BTreeMap::new();
     for window in &observed.windows {
         let links: BTreeMap<String, Wanted> = wanted
             .iter()
@@ -819,8 +832,6 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
                             "Selected instructions have no instructions path in {place}"
                         )));
                     } else {
-                        let mut grouped: BTreeMap<PathBuf, BTreeMap<String, Wanted>> =
-                            BTreeMap::new();
                         for target in &window.instructions {
                             let Some(leaf) = target.file_name().and_then(|n| n.to_str()) else {
                                 continue;
@@ -828,97 +839,101 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
                             let Some(parent) = target.parent() else {
                                 continue;
                             };
-                            grouped.entry(parent.to_path_buf()).or_default().insert(
-                                leaf.to_owned(),
-                                Wanted {
-                                    target: copy.path.clone(),
-                                    source: copy.source.clone(),
-                                    hash: Some(copy.hash),
-                                },
-                            );
-                        }
-                        for (dir, want) in grouped {
-                            jobs.push(Job {
-                                dir,
-                                want,
-                                kind: ReconcileKind::Copies,
-                                noun: "instructions file",
-                            });
+                            instruction_wanted
+                                .entry(parent.to_path_buf())
+                                .or_default()
+                                .insert(
+                                    leaf.to_owned(),
+                                    Wanted {
+                                        target: copy.path.clone(),
+                                        source: copy.source.clone(),
+                                        hash: Some(copy.hash),
+                                    },
+                                );
                         }
                     }
                 }
             }
         }
-        for job in jobs {
-            let dir = job.dir;
-            let want = job.want;
-            let kind = job.kind;
-            let noun = job.noun;
-            let seen = observed
-                .dirs
-                .get(&dir)
-                .expect("decide jobs are drawn from observed dirs");
-            if kind == ReconcileKind::Copies
-                && want.is_empty()
-                && seen.managed.is_empty()
-                && !seen
-                    .entries
-                    .values()
-                    .any(|e| matches!(e, Entry::Link(t) if owns(t)))
-            {
-                continue;
-            }
-            let owned = |name: &str, entry: &Entry| match entry {
-                Entry::Link(target) => owns(target) || seen.managed.contains_key(name),
-                Entry::File(_) | Entry::Dir(_) | Entry::Other => seen.managed.contains_key(name),
-            };
-            let satisfied = |name: &str, entry: &Entry| match entry {
-                Entry::Link(target) => {
-                    kind == ReconcileKind::Links
-                        && want
-                            .get(name)
-                            .is_some_and(|w| fs_ops::path_eq(target, &w.target))
-                }
-                Entry::File(hash) => {
-                    kind == ReconcileKind::Copies
-                        && (want.get(name).is_some_and(|w| w.hash == Some(*hash))
-                            || commands.get(name).is_some_and(|c| c.hash == *hash))
-                }
-                Entry::Dir(hash) => {
-                    kind == ReconcileKind::Copies
-                        && want.get(name).is_some_and(|w| w.hash == Some(*hash))
-                }
-                Entry::Other => false,
-            };
-            let (changes, foreign, shadowed) = reconcile(&seen.entries, &want, owned, satisfied);
-            for name in &shadowed {
-                diagnostics.push(Diagnostic::fatal(format!(
-                    "Foreign entry blocks a declared {noun}: {}/{name}",
-                    dir.display()
-                )));
-            }
-            let marker = (want.keys())
-                .filter(|name| kind == ReconcileKind::Copies && !shadowed.contains(name))
-                .map(|name| {
-                    let hash = want
-                        .get(name)
-                        .and_then(|w| w.hash)
-                        .or_else(|| commands.get(name).map(|c| c.hash))
-                        .unwrap_or_default();
-                    (name.clone(), hash)
-                })
-                .collect();
-            reconciles.push(Reconcile {
-                dir,
-                kind,
-                wanted: want,
-                entries: seen.entries.clone(),
-                foreign,
-                shadowed,
-                changes,
-                marker,
-            });
+        all_jobs.append(&mut jobs);
+    }
+    for (dir, want) in instruction_wanted {
+        all_jobs.push(Job {
+            dir,
+            want,
+            kind: ReconcileKind::Copies,
+            noun: "instructions file",
+        });
+    }
+    for job in all_jobs {
+        let dir = job.dir;
+        let want = job.want;
+        let kind = job.kind;
+        let noun = job.noun;
+        let seen = observed
+            .dirs
+            .get(&dir)
+            .expect("decide jobs are drawn from observed dirs");
+        if kind == ReconcileKind::Copies
+            && want.is_empty()
+            && seen.managed.is_empty()
+            && !seen
+                .entries
+                .values()
+                .any(|e| matches!(e, Entry::Link(t) if owns(t)))
+        {
+            continue;
         }
+        let owned = |name: &str, entry: &Entry| match entry {
+            Entry::Link(target) => owns(target) || seen.managed.contains_key(name),
+            Entry::File(_) | Entry::Dir(_) | Entry::Other => seen.managed.contains_key(name),
+        };
+        let satisfied = |name: &str, entry: &Entry| match entry {
+            Entry::Link(target) => {
+                kind == ReconcileKind::Links
+                    && want
+                        .get(name)
+                        .is_some_and(|w| fs_ops::path_eq(target, &w.target))
+            }
+            Entry::File(hash) => {
+                kind == ReconcileKind::Copies
+                    && (want.get(name).is_some_and(|w| w.hash == Some(*hash))
+                        || commands.get(name).is_some_and(|c| c.hash == *hash))
+            }
+            Entry::Dir(hash) => {
+                kind == ReconcileKind::Copies
+                    && want.get(name).is_some_and(|w| w.hash == Some(*hash))
+            }
+            Entry::Other => false,
+        };
+        let (changes, foreign, shadowed) = reconcile(&seen.entries, &want, owned, satisfied);
+        for name in &shadowed {
+            diagnostics.push(Diagnostic::fatal(format!(
+                "Foreign entry blocks a declared {noun}: {}/{name}",
+                dir.display()
+            )));
+        }
+        let marker = (want.keys())
+            .filter(|name| kind == ReconcileKind::Copies && !shadowed.contains(name))
+            .map(|name| {
+                let hash = want
+                    .get(name)
+                    .and_then(|w| w.hash)
+                    .or_else(|| commands.get(name).map(|c| c.hash))
+                    .unwrap_or_default();
+                (name.clone(), hash)
+            })
+            .collect();
+        reconciles.push(Reconcile {
+            dir,
+            kind,
+            wanted: want,
+            entries: seen.entries.clone(),
+            foreign,
+            shadowed,
+            changes,
+            marker,
+        });
     }
     Plan {
         wanted,
@@ -1439,6 +1454,36 @@ fn observe_sources(config: &Config) -> io::Result<Vec<SourceScan>> {
     })
 }
 
+fn read_dir_sparse(dir: &Path, leaves: &BTreeSet<String>) -> io::Result<Observed> {
+    let mut observed = Observed::default();
+    if !dir.is_dir() {
+        return Ok(observed);
+    }
+    observed.managed = managed_at(&dir.join(MANAGED))?;
+    let mut names = leaves.clone();
+    names.extend(observed.managed.keys().cloned());
+    for name in names {
+        if name == MANAGED {
+            continue;
+        }
+        let path = dir.join(&name);
+        if fs::symlink_metadata(&path).is_err() {
+            continue;
+        }
+        let found = match fs_ops::link_target(&path) {
+            Some(target) => Entry::Link(target),
+            None if fs_ops::is_reparse(&path) => Entry::Other,
+            None if path.is_dir() => fs_ops::tree_hash(&path).map_or(Entry::Other, Entry::Dir),
+            None if path.is_file() => {
+                fs::read(&path).map_or(Entry::Other, |bytes| Entry::File(content_hash(&bytes)))
+            }
+            None => Entry::Other,
+        };
+        observed.entries.insert(name, found);
+    }
+    Ok(observed)
+}
+
 fn read_dir(dir: &Path, kind: ReconcileKind) -> io::Result<Observed> {
     let mut observed = Observed::default();
     if !dir.is_dir() {
@@ -1749,7 +1794,7 @@ pub fn observe_windows(
                 w.dir
                     .as_ref()
                     .is_some_and(|other| fs_ops::path_eq(other, dir))
-                    || w.copy_dirs()
+                    || w.managed_copy_dirs()
                         .iter()
                         .any(|other| fs_ops::path_eq(other, dir))
             });
@@ -1761,12 +1806,12 @@ pub fn observe_windows(
                 continue;
             }
         }
-        for dir in window.copy_dirs() {
+        for dir in window.managed_copy_dirs() {
             let overlaps = out.iter().any(|w| {
                 w.dir
                     .as_ref()
                     .is_some_and(|other| fs_ops::path_eq(other, &dir))
-                    || w.copy_dirs()
+                    || w.managed_copy_dirs()
                         .iter()
                         .any(|other| fs_ops::path_eq(other, &dir))
             });
@@ -1774,6 +1819,20 @@ pub fn observe_windows(
                 diagnostics.push(Diagnostic::fatal(format!(
                     "Two declarations target the same directory: {}",
                     dir.display()
+                )));
+                bad = true;
+            }
+        }
+        for file in &window.instructions {
+            let overlaps = out.iter().any(|w| {
+                w.instructions
+                    .iter()
+                    .any(|other| fs_ops::path_eq(other, file))
+            });
+            if overlaps {
+                diagnostics.push(Diagnostic::fatal(format!(
+                    "Two declarations target the same instructions file: {}",
+                    file.display()
                 )));
                 bad = true;
             }
@@ -1847,12 +1906,14 @@ pub fn observe_windows(
         if bad {
             continue;
         }
-        if let Some(dir) = window.anchor() {
-            if dir.parent().is_some_and(|p| !p.exists()) {
-                diagnostics.push(Diagnostic::warn(format!(
-                    "Creating a directory whose parent does not exist (harness may not be installed): {}",
-                    dir.display()
-                )));
+        if entry.base == config::Base::Home {
+            if let Some(dir) = window.anchor() {
+                if dir.parent().is_some_and(|p| !p.exists()) {
+                    diagnostics.push(Diagnostic::warn(format!(
+                        "Creating a directory whose parent does not exist (harness may not be installed): {}",
+                        dir.display()
+                    )));
+                }
             }
         }
         out.push(window);
@@ -1914,14 +1975,33 @@ pub fn observe(
                 WindowKind::RetiredCommands | WindowKind::RetiredCopies => ReconcileKind::Copies,
                 _ => window.skills_kind(),
             };
-            dirs.insert(dir.clone(), read_dir(dir, dir_kind)?);
+            if matches!(
+                window.kind,
+                WindowKind::RetiredCommands | WindowKind::RetiredCopies
+            ) {
+                dirs.insert(dir.clone(), read_dir_sparse(dir, &BTreeSet::new())?);
+            } else {
+                dirs.insert(dir.clone(), read_dir(dir, dir_kind)?);
+            }
         }
         if !matches!(
             window.kind,
             WindowKind::Retired | WindowKind::RetiredCommands | WindowKind::RetiredCopies
         ) {
-            for dir in window.copy_dirs() {
+            for dir in window.managed_copy_dirs() {
                 dirs.insert(dir.clone(), read_dir(&dir, ReconcileKind::Copies)?);
+            }
+            let mut leaves: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+            for file in &window.instructions {
+                if let (Some(parent), Some(leaf)) = (file.parent(), file.file_name()) {
+                    leaves
+                        .entry(parent.to_path_buf())
+                        .or_default()
+                        .insert(leaf.to_string_lossy().into_owned());
+                }
+            }
+            for (parent, names) in leaves {
+                dirs.insert(parent.clone(), read_dir_sparse(&parent, &names)?);
             }
         }
     }
