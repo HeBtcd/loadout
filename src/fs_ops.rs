@@ -16,6 +16,27 @@ fn strip_verbatim(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+pub fn bin_on_path(name: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let exts: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT")
+            .map(|raw| raw.split(';').map(str::to_owned).collect())
+            .unwrap_or_else(|_| vec![".EXE".to_owned(), ".BAT".to_owned(), ".CMD".to_owned()])
+    } else {
+        vec![String::new()]
+    };
+    for dir in std::env::split_paths(&paths) {
+        for ext in &exts {
+            if dir.join(format!("{name}{ext}")).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn normalize(path: &Path) -> PathBuf {
     #[cfg(windows)]
     let path = &strip_verbatim(path);

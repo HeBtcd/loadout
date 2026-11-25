@@ -47,6 +47,15 @@ Use these official documentation locations as the evidence base. Fetch the curre
 9. `instructions` lists only files the harness actually reads. Do not list project-root files that are not relative to a dotdir-backed fanout location when the fanout base would make the write incorrect. Do not list merely conventional or compatibility locations.
 10. When evidence is incomplete or contradictory, omit the slot. Absence is recoverable because a later regeneration can add it; wrong writes are not recoverable.
 
+## Detection evidence
+
+Each harness may carry a `detect` object listing how discovery recognizes an installation: `bins` names bare commands looked up on PATH, `paths` names fanout-base-relative files or directories. Either kind of evidence marks the harness as installed.
+
+1. Evidence must sit outside the loadout write surface. loadout creates window directories such as `.claude/skills`; a directory loadout can create is never evidence, because discovery would then feed itself. Binaries are safe because loadout never writes to PATH entries. Files the harness itself creates, such as `.claude.json`, are safe when no channel writes them.
+2. Prefer binaries. Use paths only for harnesses without a command-line entry point or with a well-documented harness-created file.
+3. `bins` entries are bare command names without extension, directory, or dot.
+4. Omit `detect` when no reliable evidence exists. Plugin-only harnesses without a binary often have none. Omission means the harness can only be managed through an explicit fanout target, which is recoverable; false detection is not.
+
 ## Migration invariant
 
 Version 1 of the table must preserve the historical loadout skills and commands windows for existing targets even when newer research would prefer another location. These entries are compatibility pins, not extraction mistakes:

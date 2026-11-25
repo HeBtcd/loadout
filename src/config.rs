@@ -82,11 +82,18 @@ pub struct CopyLayout {
 }
 
 #[derive(Clone)]
+pub struct Detect {
+    pub paths: Vec<RelPath>,
+    pub bins: Vec<String>,
+}
+
+#[derive(Clone)]
 pub struct Harness {
     pub skills: Option<RelPath>,
     pub commands: Option<CopyLayout>,
     pub rules: Option<CopyLayout>,
     pub instructions: Vec<RelPath>,
+    pub detect: Detect,
 }
 
 pub enum Harnesses {
@@ -151,17 +158,20 @@ fn parse_select(raws: Vec<String>, name: &str) -> io::Result<Vec<Select>> {
 
 pub const DEFAULT_WINDOW: &str = ".agents/skills";
 
+#[derive(Clone)]
 pub enum CommandsDir {
     Default,
     Name(String),
     Off,
 }
 
+#[derive(Clone)]
 pub enum FanoutAddress {
     Path(String),
     Target(String),
 }
 
+#[derive(Clone)]
 pub struct Fanout {
     pub address: FanoutAddress,
     pub only: Vec<String>,
@@ -176,15 +186,23 @@ impl Fanout {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub enum Discovery {
+    Off,
+    All,
+    Only(Vec<String>),
+}
+
 pub struct Config {
     pub sources: Vec<Source>,
     pub disabled: Vec<String>,
     pub fanout: Vec<Fanout>,
+    pub discover: Discovery,
 }
 
 impl Config {
     pub fn needs_harnesses(&self) -> bool {
-        self.fanout.iter().any(Fanout::needs_harnesses)
+        self.fanout.iter().any(Fanout::needs_harnesses) || self.discover != Discovery::Off
     }
 }
 
@@ -204,6 +222,7 @@ impl Config {
             sources: parse_sources(object.get("sources"), repo)?,
             disabled: string_list(object.get("disabled"))?,
             fanout: parse_fanout(object.get("fanout"))?,
+            discover: parse_discovery(object.get("discover"))?,
         })
     }
 }
@@ -223,6 +242,30 @@ pub fn string_list(value: Option<&Value>) -> io::Result<Vec<String>> {
             "Expected a string or list of strings: {other}"
         ))),
         None => Ok(Vec::new()),
+    }
+}
+
+fn parse_discovery(value: Option<&Value>) -> io::Result<Discovery> {
+    match value {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(Discovery::Off),
+        Some(Value::Bool(true)) => Ok(Discovery::All),
+        Some(Value::Array(items)) => {
+            let mut names = Vec::new();
+            for item in items {
+                let name = item.as_str().ok_or_else(|| {
+                    io::Error::other(format!("discover entries must be target names: {item}"))
+                })?;
+                names.push(name.to_owned());
+            }
+            if names.is_empty() {
+                return Ok(Discovery::Off);
+            }
+            Ok(Discovery::Only(names))
+        }
+        Some(Value::String(name)) => Ok(Discovery::Only(vec![name.clone()])),
+        Some(other) => Err(io::Error::other(format!(
+            "discover must be a boolean or a list of target names: {other}"
+        ))),
     }
 }
 
@@ -301,7 +344,36 @@ fn parse_harness(name: &str, value: &Value) -> io::Result<Harness> {
         commands: harness_copy_layout(object.get("commands"), "commands")?,
         rules: harness_copy_layout(object.get("rules"), "rules")?,
         instructions: harness_instructions(object.get("instructions"))?,
+        detect: harness_detect(object.get("detect"))?,
     })
+}
+
+fn harness_detect(value: Option<&Value>) -> io::Result<Detect> {
+    let mut detect = Detect {
+        paths: Vec::new(),
+        bins: Vec::new(),
+    };
+    let Some(value) = value else {
+        return Ok(detect);
+    };
+    let object = value
+        .as_object()
+        .ok_or_else(|| io::Error::other("harnesses.json detect must be an object"))?;
+    for raw in string_list(object.get("paths"))? {
+        detect.paths.push(
+            RelPath::parse(&raw)
+                .map_err(|e| io::Error::other(format!("harnesses.json detect paths: {e}")))?,
+        );
+    }
+    for bin in string_list(object.get("bins"))? {
+        if bin.is_empty() || bin.contains(['/', '\\', '.']) {
+            return Err(io::Error::other(format!(
+                "harnesses.json detect bins must be bare command names: {bin}"
+            )));
+        }
+        detect.bins.push(bin);
+    }
+    Ok(detect)
 }
 
 fn parse_harnesses(text: &str) -> io::Result<BTreeMap<String, Harness>> {
