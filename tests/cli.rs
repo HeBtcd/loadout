@@ -1682,3 +1682,20 @@ fn project_agents_land_in_the_repo() {
     );
     assert!(fix.gone("home/.claude/agents/reviewer.md"));
 }
+
+#[test]
+fn a_bare_fanout_string_matching_a_harness_id_warns() {
+    let fix = Fixture::new("bare-string-trap");
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["skills"]}},
+        "fanout": ["claude"]
+    }));
+    let out = loadout(&fix.repo(), &["apply", "--dry-run"]);
+    let j = doc(&out);
+    assert!(
+        msgs(&j)
+            .iter()
+            .any(|m| m.contains("matches a harness target id")),
+        "expected the trap warning, got: {j}"
+    );
+}

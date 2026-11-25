@@ -458,9 +458,6 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 }
 
 pub fn load_harnesses(repo: &Path, needed: bool) -> Harnesses {
-    if !needed {
-        return Harnesses::Unused;
-    }
     let repo_file = repo.join("harnesses.json");
     let home_file = home_dir().map(|home| home.join(".agents").join("harnesses.json"));
     let path = if repo_file.exists() {
@@ -469,9 +466,13 @@ pub fn load_harnesses(repo: &Path, needed: bool) -> Harnesses {
         home_file.filter(|path| path.exists())
     };
     let Some(path) = path else {
-        return Harnesses::Error(
-            "harnesses.json not found; generate it with the harness-map skill".to_owned(),
-        );
+        return if needed {
+            Harnesses::Error(
+                "harnesses.json not found; generate it with the harness-map skill".to_owned(),
+            )
+        } else {
+            Harnesses::Unused
+        };
     };
     let parsed = fs_ops::read_text(&path)
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))
