@@ -92,6 +92,7 @@ pub struct Slots {
     pub skills: Option<RelPath>,
     pub commands: Option<CopyLayout>,
     pub rules: Option<CopyLayout>,
+    pub agents: Option<CopyLayout>,
     pub instructions: Vec<RelPath>,
 }
 
@@ -100,6 +101,7 @@ pub struct Harness {
     pub skills: Option<RelPath>,
     pub commands: Option<CopyLayout>,
     pub rules: Option<CopyLayout>,
+    pub agents: Option<CopyLayout>,
     pub instructions: Vec<RelPath>,
     pub detect: Detect,
     pub project: Option<Slots>,
@@ -365,6 +367,7 @@ fn parse_harness(name: &str, value: &Value) -> io::Result<Harness> {
         skills: harness_path(object.get("skills"), "skills")?,
         commands: harness_copy_layout(object.get("commands"), "commands")?,
         rules: harness_copy_layout(object.get("rules"), "rules")?,
+        agents: harness_copy_layout(object.get("agents"), "agents")?,
         instructions: harness_instructions(object.get("instructions"))?,
         detect: harness_detect(object.get("detect"))?,
         project: harness_project(object.get("project"))?,
@@ -376,6 +379,7 @@ fn harness_slots(object: &serde_json::Map<String, Value>) -> io::Result<Slots> {
         skills: harness_path(object.get("skills"), "skills")?,
         commands: harness_copy_layout(object.get("commands"), "commands")?,
         rules: harness_copy_layout(object.get("rules"), "rules")?,
+        agents: harness_copy_layout(object.get("agents"), "agents")?,
         instructions: harness_instructions(object.get("instructions"))?,
     })
 }

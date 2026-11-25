@@ -62,6 +62,7 @@ fn offerings(spec: &config::Source, scan: &engine::SourceScan) -> Value {
             })).collect::<Vec<_>>(),
         "commands": scan.commands.iter().map(|(path, _)| path).collect::<Vec<_>>(),
         "rules": scan.rules.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+        "agents": scan.agents.iter().map(|(path, _)| path).collect::<Vec<_>>(),
         "instructions": scan.instructions.iter().map(|(path, _)| path).collect::<Vec<_>>(),
     })
 }
@@ -180,6 +181,8 @@ pub fn apply_plan(repo: &Path, path: &Path, dry: bool, decl: Option<&Path>) -> i
                     w.commands_ext.clone(),
                     w.rules_dir.as_ref().map(|d| fs_ops::normalize(d)),
                     w.rules_ext.clone(),
+                    w.agents_dir.as_ref().map(|d| fs_ops::normalize(d)),
+                    w.agents_ext.clone(),
                     w.instructions
                         .iter()
                         .map(|d| fs_ops::normalize(d))

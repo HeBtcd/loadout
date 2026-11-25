@@ -21,6 +21,10 @@
         "dir": ".claude/rules",
         "ext": ".md"
       },
+      "agents": {
+        "dir": ".claude/agents",
+        "ext": ".md"
+      },
       "instructions": [
         ".claude/CLAUDE.md"
       ],
@@ -28,6 +32,10 @@
         "skills": ".claude/skills",
         "rules": {
           "dir": ".claude/rules",
+          "ext": ".md"
+        },
+        "agents": {
+          "dir": ".claude/agents",
           "ext": ".md"
         },
         "instructions": [
@@ -142,10 +150,25 @@
       }
     },
     "opencode": {
-      "skills": ".opencode/skills",
+      "skills": ".config/opencode/skills",
       "commands": {
-        "dir": ".opencode/commands",
+        "dir": ".config/opencode/commands",
         "ext": ".md"
+      },
+      "agents": {
+        "dir": ".config/opencode/agents",
+        "ext": ".md"
+      },
+      "project": {
+        "skills": ".opencode/skills",
+        "commands": {
+          "dir": ".opencode/commands",
+          "ext": ".md"
+        },
+        "agents": {
+          "dir": ".opencode/agents",
+          "ext": ".md"
+        }
       }
     },
     "warp": {
