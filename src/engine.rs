@@ -1701,6 +1701,13 @@ pub fn observe_windows(
         let window = match &entry.address {
             config::FanoutAddress::Path(raw) => match expand(raw, repo) {
                 Ok(path) => {
+                    if let config::Harnesses::Ready(table) = harnesses {
+                        if table.contains_key(raw.as_str()) {
+                            diagnostics.push(Diagnostic::warn(format!(
+                                "Fanout path {raw} matches a harness target id; a target entry may have been intended"
+                            )));
+                        }
+                    }
                     let dir = fs_ops::normalize(&path);
                     let name = match &entry.commands {
                         config::CommandsDir::Default => Some("commands"),
