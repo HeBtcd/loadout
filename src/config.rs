@@ -88,12 +88,21 @@ pub struct Detect {
 }
 
 #[derive(Clone)]
+pub struct Slots {
+    pub skills: Option<RelPath>,
+    pub commands: Option<CopyLayout>,
+    pub rules: Option<CopyLayout>,
+    pub instructions: Vec<RelPath>,
+}
+
+#[derive(Clone)]
 pub struct Harness {
     pub skills: Option<RelPath>,
     pub commands: Option<CopyLayout>,
     pub rules: Option<CopyLayout>,
     pub instructions: Vec<RelPath>,
     pub detect: Detect,
+    pub project: Option<Slots>,
 }
 
 pub enum Harnesses {
@@ -171,13 +180,26 @@ pub enum FanoutAddress {
     Target(String),
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub enum Base {
+    Home,
+    Repo,
+}
+
 #[derive(Clone)]
 pub struct Fanout {
     pub address: FanoutAddress,
     pub only: Vec<String>,
     pub exclude: Vec<String>,
     pub commands: CommandsDir,
-    pub copies: bool,
+    pub copies: Option<bool>,
+    pub base: Base,
+}
+
+impl Fanout {
+    pub fn copies(&self) -> bool {
+        self.copies.unwrap_or(self.base == Base::Repo)
+    }
 }
 
 impl Fanout {
@@ -345,7 +367,27 @@ fn parse_harness(name: &str, value: &Value) -> io::Result<Harness> {
         rules: harness_copy_layout(object.get("rules"), "rules")?,
         instructions: harness_instructions(object.get("instructions"))?,
         detect: harness_detect(object.get("detect"))?,
+        project: harness_project(object.get("project"))?,
     })
+}
+
+fn harness_slots(object: &serde_json::Map<String, Value>) -> io::Result<Slots> {
+    Ok(Slots {
+        skills: harness_path(object.get("skills"), "skills")?,
+        commands: harness_copy_layout(object.get("commands"), "commands")?,
+        rules: harness_copy_layout(object.get("rules"), "rules")?,
+        instructions: harness_instructions(object.get("instructions"))?,
+    })
+}
+
+fn harness_project(value: Option<&Value>) -> io::Result<Option<Slots>> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(object)) => Ok(Some(harness_slots(object)?)),
+        Some(other) => Err(io::Error::other(format!(
+            "harnesses.json project must be an object: {other}"
+        ))),
+    }
 }
 
 fn harness_detect(value: Option<&Value>) -> io::Result<Detect> {
@@ -468,9 +510,19 @@ fn parse_fanout(value: Option<&Value>) -> io::Result<Vec<Fanout>> {
             }
         };
         let copies = match item.get("copies") {
-            None => false,
-            Some(Value::Bool(b)) => *b,
+            None => None,
+            Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err(io::Error::other("a fanout copies entry must be a boolean")),
+        };
+        let base = match item.get("base") {
+            None => Base::Home,
+            Some(Value::String(text)) if text == "home" => Base::Home,
+            Some(Value::String(text)) if text == "repo" => Base::Repo,
+            Some(other) => {
+                return Err(io::Error::other(format!(
+                    "a fanout base entry must be \"home\" or \"repo\": {other}"
+                )))
+            }
         };
         Ok(Fanout {
             address,
@@ -478,6 +530,7 @@ fn parse_fanout(value: Option<&Value>) -> io::Result<Vec<Fanout>> {
             exclude: string_list(item.get("exclude"))?,
             commands: commands_dir_of(item.get("commands"))?,
             copies,
+            base,
         })
     };
     match value {

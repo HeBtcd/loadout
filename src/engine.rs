@@ -1573,7 +1573,8 @@ pub fn observe_windows(
                         only: Vec::new(),
                         exclude: Vec::new(),
                         commands: config::CommandsDir::Default,
-                        copies: false,
+                        copies: None,
+                        base: config::Base::Home,
                     });
                 }
             }
@@ -1605,7 +1606,7 @@ pub fn observe_windows(
                             only: only.clone(),
                             exclude: exclude.clone(),
                         },
-                        copies: entry.copies,
+                        copies: entry.copies(),
                     })
                 }
                 Err(e) => {
@@ -1643,22 +1644,46 @@ pub fn observe_windows(
                     )));
                     continue;
                 };
-                let Some(home) = config::home_dir() else {
-                    diagnostics.push(Diagnostic::fatal(
-                        "Cannot resolve the home directory for a target fanout",
-                    ));
-                    continue;
+                let root = match entry.base {
+                    config::Base::Home => match config::home_dir() {
+                        Some(home) => home,
+                        None => {
+                            diagnostics.push(Diagnostic::fatal(
+                                "Cannot resolve the home directory for a target fanout",
+                            ));
+                            continue;
+                        }
+                    },
+                    config::Base::Repo => repo.to_path_buf(),
                 };
-                let join = |rel: &config::RelPath| fs_ops::normalize(&home.join(rel.path()));
-                let skills = harness.skills.as_ref().map(join);
+                let machine = config::Slots {
+                    skills: harness.skills.clone(),
+                    commands: harness.commands.clone(),
+                    rules: harness.rules.clone(),
+                    instructions: harness.instructions.clone(),
+                };
+                let slots = match entry.base {
+                    config::Base::Home => machine,
+                    config::Base::Repo => match harness.project.clone() {
+                        Some(slots) => slots,
+                        None => {
+                            diagnostics.push(Diagnostic::warn(format!(
+                                "Target {id} has no project layout in harnesses.json; skipped"
+                            )));
+                            continue;
+                        }
+                    },
+                };
+                let join = |rel: &config::RelPath| fs_ops::normalize(&root.join(rel.path()));
+                let skills = slots.skills.as_ref().map(join);
                 let commands = match &entry.commands {
-                    config::CommandsDir::Default => harness
+                    config::CommandsDir::Default => slots
                         .commands
                         .clone()
                         .map(|layout| (join(&layout.dir), layout.ext)),
                     config::CommandsDir::Off => None,
                     config::CommandsDir::Name(name) => skills.as_ref().map(|dir| {
-                        let ext = harness
+                        let ext = slots
                             .commands
                             .as_ref()
                             .map(|layout| layout.ext.clone())
@@ -1666,11 +1691,11 @@ pub fn observe_windows(
                         (fs_ops::normalize(&named_commands_dir(dir, name)), ext)
                     }),
                 };
-                let rules = harness
+                let rules = slots
                     .rules
                     .clone()
                     .map(|layout| (join(&layout.dir), layout.ext));
-                let instructions = harness.instructions.iter().map(join).collect();
+                let instructions = slots.instructions.iter().map(join).collect();
                 Some(Window {
                     dir: skills,
                     commands_dir: commands.as_ref().map(|(dir, _)| dir.clone()),
@@ -1682,7 +1707,7 @@ pub fn observe_windows(
                         only: only.clone(),
                         exclude: exclude.clone(),
                     },
-                    copies: entry.copies,
+                    copies: entry.copies(),
                 })
             }
         };
