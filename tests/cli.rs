@@ -668,7 +668,7 @@ fn removing_a_source_removes_its_managed_entries() {
 }
 
 #[test]
-fn copies_materialize_directories_and_drift_makes_them_foreign() {
+fn copies_materialize_directories_and_overwrite_drift() {
     let fix = Fixture::new("copies-drift");
     source_tree(&fix);
     fix.setup(json!({
@@ -694,13 +694,29 @@ fn copies_materialize_directories_and_drift_makes_them_foreign() {
         "---\nname: alpha\n---\nedited\n",
     )
     .unwrap();
-    let j = refused(&loadout(&fix.repo(), &["apply"]));
-    assert!(msgs(&j)
-        .iter()
-        .any(|m| m.contains("Foreign entry blocks a declared Skill")));
+    let j = applied(&loadout(&fix.repo(), &["apply"]));
+    assert_eq!(j["installed"], 1);
     assert_eq!(
         fs::read_to_string(fix.path("repo/flat/alpha/SKILL.md")).unwrap(),
-        "---\nname: alpha\n---\nedited\n"
+        "---\nname: alpha\n---\nalpha\n"
+    );
+}
+
+#[test]
+fn command_drift_is_overwritten_on_the_next_apply() {
+    let fix = Fixture::new("commands-drift");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    fs::write(fix.path("repo/.claude/commands/review.md"), "user edit\n").unwrap();
+    let j = applied(&loadout(&fix.repo(), &["apply"]));
+    assert_eq!(j["installed"], 1);
+    assert_eq!(
+        fs::read_to_string(fix.path("repo/.claude/commands/review.md")).unwrap(),
+        "review things\n"
     );
 }
 
@@ -715,7 +731,6 @@ fn switching_between_links_and_copies_is_symmetric() {
     applied(&loadout(&fix.repo(), &["apply"]));
     assert!(is_link(&fix.path("repo/.claude/skills/alpha")));
 
-    // Links -> Copies
     fix.setup(json!({
         "sources": {"v": {"path": "vendor", "select": ["*"]}},
         "fanout": [{"target": "claude", "copies": true}]
@@ -727,7 +742,6 @@ fn switching_between_links_and_copies_is_symmetric() {
         .path("repo/.claude/skills/.agents-managed.json")
         .is_file());
 
-    // Copies -> Links
     fix.setup(json!({
         "sources": {"v": {"path": "vendor", "select": ["*"]}},
         "fanout": [{"target": "claude", "copies": false}]
@@ -736,7 +750,6 @@ fn switching_between_links_and_copies_is_symmetric() {
     assert!(is_link(&fix.path("repo/.claude/skills/alpha")));
     assert!(fix.gone("repo/.claude/skills/.agents-managed.json"));
 
-    // Drifted copy is not clobbered when switching from Copies -> Links
     fix.setup(json!({
         "sources": {"v": {"path": "vendor", "select": ["*"]}},
         "fanout": [{"target": "claude", "copies": true}]
@@ -751,14 +764,9 @@ fn switching_between_links_and_copies_is_symmetric() {
         "sources": {"v": {"path": "vendor", "select": ["*"]}},
         "fanout": [{"target": "claude", "copies": false}]
     }));
-    let j = refused(&loadout(&fix.repo(), &["apply"]));
-    assert!(msgs(&j)
-        .iter()
-        .any(|m| m.contains("Foreign entry blocks a declared Skill")));
-    assert_eq!(
-        fs::read_to_string(fix.path("repo/.claude/skills/alpha/SKILL.md")).unwrap(),
-        "---\nname: alpha\n---\nedited\n"
-    );
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(is_link(&fix.path("repo/.claude/skills/alpha")));
+    assert!(fix.gone("repo/.claude/skills/.agents-managed.json"));
 }
 
 #[test]
