@@ -16,9 +16,16 @@ fn loadout(repo: &Path, args: &[&str]) -> Out {
     loadout_stdin(repo, args, None)
 }
 
+fn home_for(repo: &Path) -> PathBuf {
+    repo.parent()
+        .map(|root| root.join("home"))
+        .filter(|home| home.is_dir())
+        .unwrap_or_else(|| std::env::temp_dir().join("loadout-test-no-home"))
+}
+
 fn loadout_stdin(repo: &Path, args: &[&str], stdin: Option<&str>) -> Out {
     let mut cmd = Command::new(BIN);
-    let no_home = std::env::temp_dir().join("loadout-test-no-home");
+    let no_home = home_for(repo);
     cmd.arg("--repo")
         .arg(repo)
         .args(args)
@@ -90,7 +97,7 @@ impl Fixture {
     fn new(name: &str) -> Fixture {
         let root = std::env::temp_dir().join(format!("loadout-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("create fixture");
+        fs::create_dir_all(root.join("home")).expect("create fixture home");
         Fixture { root }
     }
     fn path(&self, rel: &str) -> PathBuf {
@@ -229,7 +236,15 @@ fn decl_error(fix: &Fixture, decl: Value, needle: &str) {
 
 #[test]
 fn version_flag_prints_the_version() {
-    let out = Command::new(BIN).arg("-V").output().expect("run -V");
+    let out = Command::new(BIN)
+        .arg("-V")
+        .env("HOME", std::env::temp_dir().join("loadout-test-no-home"))
+        .env(
+            "USERPROFILE",
+            std::env::temp_dir().join("loadout-test-no-home"),
+        )
+        .output()
+        .expect("run -V");
     assert_eq!(out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("loadout "));
 }
@@ -238,7 +253,14 @@ fn version_flag_prints_the_version() {
 fn unknown_or_incomplete_arguments_exit_two() {
     let fix = Fixture::new("arg-errors");
     fs::create_dir_all(fix.repo()).unwrap();
-    let bare = Command::new(BIN).output().expect("run bare");
+    let bare = Command::new(BIN)
+        .env("HOME", std::env::temp_dir().join("loadout-test-no-home"))
+        .env(
+            "USERPROFILE",
+            std::env::temp_dir().join("loadout-test-no-home"),
+        )
+        .output()
+        .expect("run bare");
     assert_eq!(bare.status.code(), Some(2));
     for args in [
         &[][..],
@@ -391,6 +413,23 @@ fn managed_or_doubled_windows_are_refused() {
 }
 
 #[test]
+fn harness_targets_resolve_against_the_home_directory() {
+    let fix = Fixture::new("target-home-base");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(
+        is_link(&fix.path("home/.claude/skills/alpha")),
+        "target window must land under HOME, not the repo"
+    );
+    assert!(fix.path("home/.claude/commands/review.md").is_file());
+    assert!(fix.gone("repo/.claude"));
+}
+
+#[test]
 fn installing_links_skills_and_copies_commands() {
     let fix = Fixture::new("install-happy");
     source_tree(&fix);
@@ -401,25 +440,25 @@ fn installing_links_skills_and_copies_commands() {
     let j = applied(&loadout(&fix.repo(), &["apply"]));
     assert_eq!(j["installed"], 5);
 
-    let alpha = fix.path("repo/.claude/skills/alpha");
+    let alpha = fix.path("home/.claude/skills/alpha");
     assert!(is_link(&alpha), ".claude/skills/alpha should be a link");
     assert_eq!(
         fs::canonicalize(&alpha).unwrap(),
         fs::canonicalize(fix.path("repo/vendor/skills/alpha")).unwrap()
     );
-    assert!(is_link(&fix.path("repo/.claude/skills/beta")));
-    assert!(is_link(&fix.path("repo/.devin/skills/alpha")));
+    assert!(is_link(&fix.path("home/.claude/skills/beta")));
+    assert!(is_link(&fix.path("home/.devin/skills/alpha")));
 
-    let review = fix.path("repo/.claude/commands/review.md");
+    let review = fix.path("home/.claude/commands/review.md");
     assert!(review.is_file() && !is_link(&review));
     assert_eq!(fs::read_to_string(&review).unwrap(), "review things\n");
     let ledger: Value = serde_json::from_str(
-        &fs::read_to_string(fix.path("repo/.claude/commands/.agents-managed.json")).unwrap(),
+        &fs::read_to_string(fix.path("home/.claude/commands/.agents-managed.json")).unwrap(),
     )
     .unwrap();
     assert!(ledger["review.md"].is_string());
 
-    assert!(!fix.path("repo/.devin/commands").exists());
+    assert!(!fix.path("home/.devin/commands").exists());
     assert!(msgs(&j).iter().any(|m| m.contains("no commands directory")));
     assert!(fix.path("repo/.agents-state.json").is_file());
 }
@@ -460,7 +499,7 @@ fn a_dry_run_writes_nothing() {
     let j = doc(&out);
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(j["outcome"], "planned");
-    assert!(fix.gone("repo/.claude"));
+    assert!(fix.gone("home/.claude"));
     assert!(fix.gone("repo/.agents-state.json"));
 }
 
@@ -500,19 +539,19 @@ fn select_names_a_scope() {
         "fanout": [{"target": "claude"}]
     }));
     applied(&loadout(&fix.repo(), &["apply"]));
-    assert!(is_link(&fix.path("repo/.claude/skills/beta")));
-    assert!(fix.path("repo/.claude/commands/vcmd.md").is_file());
-    assert!(fix.gone("repo/.claude/skills/alpha"));
-    assert!(fix.gone("repo/.claude/commands/root.md"));
+    assert!(is_link(&fix.path("home/.claude/skills/beta")));
+    assert!(fix.path("home/.claude/commands/vcmd.md").is_file());
+    assert!(fix.gone("home/.claude/skills/alpha"));
+    assert!(fix.gone("home/.claude/commands/root.md"));
 
     fix.setup(json!({
         "sources": {"v": {"path": "vendor", "select": ["commands"]}},
         "fanout": [{"target": "claude"}]
     }));
     applied(&loadout(&fix.repo(), &["apply"]));
-    assert!(fix.path("repo/.claude/commands/root.md").is_file());
-    assert!(fix.gone("repo/.claude/commands/vcmd.md"));
-    assert!(fix.gone("repo/.claude/skills/beta"));
+    assert!(fix.path("home/.claude/commands/root.md").is_file());
+    assert!(fix.gone("home/.claude/commands/vcmd.md"));
+    assert!(fix.gone("home/.claude/skills/beta"));
 }
 
 #[test]
@@ -532,7 +571,7 @@ fn an_unmatched_select_is_a_fatal_refusal() {
     assert!(msgs(&j)
         .iter()
         .any(|m| m.contains("Select resolves to no Skills or commands")));
-    assert!(fix.gone("repo/.claude"));
+    assert!(fix.gone("home/.claude"));
 }
 
 #[test]
@@ -545,9 +584,9 @@ fn disabled_names_are_not_installed() {
         "disabled": ["alpha", "review"]
     }));
     applied(&loadout(&fix.repo(), &["apply"]));
-    assert!(fix.gone("repo/.claude/skills/alpha"));
-    assert!(is_link(&fix.path("repo/.claude/skills/beta")));
-    assert!(fix.gone("repo/.claude/commands/review.md"));
+    assert!(fix.gone("home/.claude/skills/alpha"));
+    assert!(is_link(&fix.path("home/.claude/skills/beta")));
+    assert!(fix.gone("home/.claude/commands/review.md"));
 }
 
 #[test]
@@ -559,9 +598,9 @@ fn only_filters_a_window() {
         "fanout": [{"target": "claude", "only": ["alpha", "review"]}]
     }));
     applied(&loadout(&fix.repo(), &["apply"]));
-    assert!(is_link(&fix.path("repo/.claude/skills/alpha")));
-    assert!(fix.path("repo/.claude/commands/review.md").is_file());
-    assert!(fix.gone("repo/.claude/skills/beta"));
+    assert!(is_link(&fix.path("home/.claude/skills/alpha")));
+    assert!(fix.path("home/.claude/commands/review.md").is_file());
+    assert!(fix.gone("home/.claude/skills/beta"));
 
     fix.setup(json!({
         "sources": {"v": {"path": "vendor", "select": ["*"]}},
@@ -571,7 +610,7 @@ fn only_filters_a_window() {
     assert!(msgs(&j)
         .iter()
         .any(|m| m.contains("Filter names no installed") && m.contains("ghost")));
-    assert!(fix.gone("repo/.claude/commands/review.md"));
+    assert!(fix.gone("home/.claude/commands/review.md"));
 }
 
 #[test]
@@ -596,7 +635,7 @@ fn duplicate_skill_names_are_fatal() {
 fn a_foreign_dir_shadowing_a_skill_is_a_refusal() {
     let fix = Fixture::new("foreign-shadow");
     source_tree(&fix);
-    fix.write("repo/.claude/skills/alpha/SKILL.md", "mine\n");
+    fix.write("home/.claude/skills/alpha/SKILL.md", "mine\n");
     fix.setup(json!({
         "sources": {"v": {"path": "vendor", "select": ["*"]}},
         "fanout": [{"target": "claude"}]
@@ -606,11 +645,11 @@ fn a_foreign_dir_shadowing_a_skill_is_a_refusal() {
         .iter()
         .any(|m| m.contains("Foreign entry blocks a declared Skill")));
     assert_eq!(
-        fs::read_to_string(fix.path("repo/.claude/skills/alpha/SKILL.md")).unwrap(),
+        fs::read_to_string(fix.path("home/.claude/skills/alpha/SKILL.md")).unwrap(),
         "mine\n"
     );
-    assert!(fix.gone("repo/.claude/skills/beta"));
-    assert!(fix.gone("repo/.claude/commands/review.md"));
+    assert!(fix.gone("home/.claude/skills/beta"));
+    assert!(fix.gone("home/.claude/commands/review.md"));
 }
 
 #[test]
@@ -622,8 +661,8 @@ fn retiring_a_window_removes_owned_entries_and_keeps_foreign() {
         "fanout": [{"target": "claude"}]
     }));
     applied(&loadout(&fix.repo(), &["apply"]));
-    fix.write("repo/.claude/skills/mine/SKILL.md", "keep\n");
-    fix.write("repo/.claude/commands/mine.md", "keep\n");
+    fix.write("home/.claude/skills/mine/SKILL.md", "keep\n");
+    fix.write("home/.claude/commands/mine.md", "keep\n");
 
     fix.setup(json!({
         "sources": {"v": {"path": "vendor", "select": ["*"]}},
@@ -631,19 +670,19 @@ fn retiring_a_window_removes_owned_entries_and_keeps_foreign() {
     }));
     applied(&loadout(&fix.repo(), &["apply"]));
 
-    assert!(fix.gone("repo/.claude/skills/alpha"));
-    assert!(fix.gone("repo/.claude/skills/beta"));
-    assert!(fix.gone("repo/.claude/commands/review.md"));
-    assert!(fix.gone("repo/.claude/commands/.agents-managed.json"));
+    assert!(fix.gone("home/.claude/skills/alpha"));
+    assert!(fix.gone("home/.claude/skills/beta"));
+    assert!(fix.gone("home/.claude/commands/review.md"));
+    assert!(fix.gone("home/.claude/commands/.agents-managed.json"));
     assert_eq!(
-        fs::read_to_string(fix.path("repo/.claude/skills/mine/SKILL.md")).unwrap(),
+        fs::read_to_string(fix.path("home/.claude/skills/mine/SKILL.md")).unwrap(),
         "keep\n"
     );
     assert_eq!(
-        fs::read_to_string(fix.path("repo/.claude/commands/mine.md")).unwrap(),
+        fs::read_to_string(fix.path("home/.claude/commands/mine.md")).unwrap(),
         "keep\n"
     );
-    assert!(is_link(&fix.path("repo/.devin/skills/alpha")));
+    assert!(is_link(&fix.path("home/.devin/skills/alpha")));
     assert!(fix.path("repo/vendor/skills/alpha/SKILL.md").is_file());
 }
 
@@ -660,9 +699,9 @@ fn removing_a_source_removes_its_managed_entries() {
     fix.setup(json!({"fanout": [{"target": "claude"}]}));
     applied(&loadout(&fix.repo(), &["apply"]));
 
-    assert!(fix.gone("repo/.claude/skills/alpha"));
-    assert!(fix.gone("repo/.claude/skills/beta"));
-    assert!(fix.gone("repo/.claude/commands/review.md"));
+    assert!(fix.gone("home/.claude/skills/alpha"));
+    assert!(fix.gone("home/.claude/skills/beta"));
+    assert!(fix.gone("home/.claude/commands/review.md"));
     assert!(fix.path("repo/vendor/skills/alpha/SKILL.md").is_file());
 }
 
@@ -710,11 +749,11 @@ fn command_drift_is_overwritten_on_the_next_apply() {
         "fanout": [{"target": "claude"}]
     }));
     applied(&loadout(&fix.repo(), &["apply"]));
-    fs::write(fix.path("repo/.claude/commands/review.md"), "user edit\n").unwrap();
+    fs::write(fix.path("home/.claude/commands/review.md"), "user edit\n").unwrap();
     let j = applied(&loadout(&fix.repo(), &["apply"]));
     assert_eq!(j["installed"], 1);
     assert_eq!(
-        fs::read_to_string(fix.path("repo/.claude/commands/review.md")).unwrap(),
+        fs::read_to_string(fix.path("home/.claude/commands/review.md")).unwrap(),
         "review things\n"
     );
 }
@@ -728,17 +767,17 @@ fn switching_between_links_and_copies_is_symmetric() {
         "fanout": [{"target": "claude"}]
     }));
     applied(&loadout(&fix.repo(), &["apply"]));
-    assert!(is_link(&fix.path("repo/.claude/skills/alpha")));
+    assert!(is_link(&fix.path("home/.claude/skills/alpha")));
 
     fix.setup(json!({
         "sources": {"v": {"path": "vendor", "select": ["*"]}},
         "fanout": [{"target": "claude", "copies": true}]
     }));
     applied(&loadout(&fix.repo(), &["apply"]));
-    assert!(fix.path("repo/.claude/skills/alpha").is_dir());
-    assert!(!is_link(&fix.path("repo/.claude/skills/alpha")));
+    assert!(fix.path("home/.claude/skills/alpha").is_dir());
+    assert!(!is_link(&fix.path("home/.claude/skills/alpha")));
     assert!(fix
-        .path("repo/.claude/skills/.agents-managed.json")
+        .path("home/.claude/skills/.agents-managed.json")
         .is_file());
 
     fix.setup(json!({
@@ -746,8 +785,8 @@ fn switching_between_links_and_copies_is_symmetric() {
         "fanout": [{"target": "claude", "copies": false}]
     }));
     applied(&loadout(&fix.repo(), &["apply"]));
-    assert!(is_link(&fix.path("repo/.claude/skills/alpha")));
-    assert!(fix.gone("repo/.claude/skills/.agents-managed.json"));
+    assert!(is_link(&fix.path("home/.claude/skills/alpha")));
+    assert!(fix.gone("home/.claude/skills/.agents-managed.json"));
 
     fix.setup(json!({
         "sources": {"v": {"path": "vendor", "select": ["*"]}},
@@ -755,7 +794,7 @@ fn switching_between_links_and_copies_is_symmetric() {
     }));
     applied(&loadout(&fix.repo(), &["apply"]));
     fs::write(
-        fix.path("repo/.claude/skills/alpha/SKILL.md"),
+        fix.path("home/.claude/skills/alpha/SKILL.md"),
         "---\nname: alpha\n---\nedited\n",
     )
     .unwrap();
@@ -764,8 +803,8 @@ fn switching_between_links_and_copies_is_symmetric() {
         "fanout": [{"target": "claude", "copies": false}]
     }));
     applied(&loadout(&fix.repo(), &["apply"]));
-    assert!(is_link(&fix.path("repo/.claude/skills/alpha")));
-    assert!(fix.gone("repo/.claude/skills/.agents-managed.json"));
+    assert!(is_link(&fix.path("home/.claude/skills/alpha")));
+    assert!(fix.gone("home/.claude/skills/.agents-managed.json"));
 }
 
 #[test]
@@ -789,12 +828,12 @@ fn a_plan_round_trips_into_apply_plan() {
     let j = doc(&dry);
     assert_eq!(dry.code, 0, "{}", dry.stderr);
     assert_eq!(j["outcome"], "planned");
-    assert!(fix.gone("repo/.claude"));
+    assert!(fix.gone("home/.claude"));
 
     let out = loadout_stdin(&fix.repo(), &["apply-plan", "-"], Some(&d.to_string()));
     applied(&out);
-    assert!(is_link(&fix.path("repo/.claude/skills/alpha")));
-    assert!(fix.path("repo/.claude/commands/review.md").is_file());
+    assert!(is_link(&fix.path("home/.claude/skills/alpha")));
+    assert!(fix.path("home/.claude/commands/review.md").is_file());
 }
 
 #[test]
@@ -833,7 +872,7 @@ fn forged_plan_documents_are_rejected() {
         .push(json!({"dir": fix.path("repo/rogue").to_string_lossy(), "kind": "links"}));
     apply_rejection(&fix, &d, "does not declare");
 
-    fix.write("repo/.claude/commands/foreign.md", "mine\n");
+    fix.write("home/.claude/commands/foreign.md", "mine\n");
     let mut d = plan_doc(&fix);
     let reconcile = d["plan"]["reconciles"]
         .as_array_mut()
@@ -860,7 +899,7 @@ fn forged_plan_documents_are_rejected() {
     let file = fix.write("forged.json", &d.to_string());
     let out = loadout(&fix.repo(), &["apply-plan", file.to_str().unwrap()]);
     refused(&out);
-    assert!(fix.gone("repo/.claude/skills/alpha"));
+    assert!(fix.gone("home/.claude/skills/alpha"));
 
     fix.setup(json!({
         "sources": {"v": {"path": "vendor", "select": ["*"]}},
@@ -923,7 +962,7 @@ fn warnings_do_not_block_an_apply() {
     }));
     let j = applied(&loadout(&fix.repo(), &["apply"]));
     assert!(msgs(&j).iter().any(|m| m.contains("no valid name")));
-    assert!(fix.gone("repo/.claude/skills/noname"));
+    assert!(fix.gone("home/.claude/skills/noname"));
 }
 
 #[test]
@@ -941,8 +980,9 @@ fn the_decl_flag_selects_a_declaration() {
         &fix.repo(),
         &["apply", "--decl", file.to_str().unwrap()],
     ));
-    assert!(is_link(&fix.path("repo/.claude/skills/alpha")));
+    assert!(is_link(&fix.path("home/.claude/skills/alpha")));
 
+    let home = home_for(&fix.repo());
     let out = Command::new(BIN)
         .args([
             "apply",
@@ -951,6 +991,8 @@ fn the_decl_flag_selects_a_declaration() {
             "--decl",
             file.to_str().unwrap(),
         ])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .output()
         .expect("run post-verb flags");
     applied(&Out {
@@ -968,7 +1010,7 @@ fn the_decl_flag_selects_a_declaration() {
         &["apply", "--decl", "-"],
         Some(&decl.to_string()),
     ));
-    assert!(is_link(&fix.path("repo/.claude/skills/alpha")));
+    assert!(is_link(&fix.path("home/.claude/skills/alpha")));
 }
 
 #[test]
@@ -1012,7 +1054,7 @@ fn fetch_on_local_sources_is_a_noop() {
     let j = doc(&out);
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(j["diagnostics"], json!([]));
-    assert!(fix.gone("repo/.claude"));
+    assert!(fix.gone("home/.claude"));
 }
 
 #[test]
@@ -1052,9 +1094,9 @@ fn git_sources_are_materialized_and_installed() {
     let j = applied(&loadout(&fix.repo(), &["apply"]));
     assert_eq!(j["installed"], 2);
     assert!(fix.path("repo/.sources/upstream/repo/.git").exists());
-    assert!(is_link(&fix.path("repo/.claude/skills/gamma")));
+    assert!(is_link(&fix.path("home/.claude/skills/gamma")));
     assert_eq!(
-        fs::read(fix.path("repo/.claude/commands/g.md")).unwrap(),
+        fs::read(fix.path("home/.claude/commands/g.md")).unwrap(),
         fs::read(fix.path("repo/.sources/upstream/repo/commands/g.md")).unwrap()
     );
 }
@@ -1068,11 +1110,11 @@ fn rules_fanout_lands_copies_in_the_rules_directory() {
         "fanout": [{"target": "claude"}]
     }));
     applied(&loadout(&fix.repo(), &["apply"]));
-    let copied = fix.path("repo/.claude/rules/foo.md");
+    let copied = fix.path("home/.claude/rules/foo.md");
     assert!(copied.is_file() && !is_link(&copied));
     assert_eq!(fs::read_to_string(copied).unwrap(), "rule bytes\n");
     let ledger: Value = serde_json::from_str(
-        &fs::read_to_string(fix.path("repo/.claude/rules/.agents-managed.json")).unwrap(),
+        &fs::read_to_string(fix.path("home/.claude/rules/.agents-managed.json")).unwrap(),
     )
     .unwrap();
     assert!(ledger["foo.md"].is_string());
@@ -1087,15 +1129,15 @@ fn cursor_rules_rename_markdown_to_mdc_without_changing_bytes() {
         "fanout": [{"target": "cursor"}]
     }));
     applied(&loadout(&fix.repo(), &["apply"]));
-    let copied = fix.path("repo/.cursor/rules/foo.mdc");
+    let copied = fix.path("home/.cursor/rules/foo.mdc");
     assert!(copied.is_file());
-    assert!(fix.gone("repo/.cursor/rules/foo.md"));
+    assert!(fix.gone("home/.cursor/rules/foo.md"));
     assert_eq!(
         fs::read(copied).unwrap(),
         fs::read(fix.path("repo/vendor/rules/foo.md")).unwrap()
     );
     let ledger: Value = serde_json::from_str(
-        &fs::read_to_string(fix.path("repo/.cursor/rules/.agents-managed.json")).unwrap(),
+        &fs::read_to_string(fix.path("home/.cursor/rules/.agents-managed.json")).unwrap(),
     )
     .unwrap();
     assert!(ledger["foo.mdc"].is_string());
@@ -1119,15 +1161,15 @@ fn instructions_fanout_writes_identical_bytes_to_every_listed_path() {
     applied(&loadout(&fix.repo(), &["apply"]));
     let source = fs::read(fix.path("repo/vendor/instructions/AGENTS.md")).unwrap();
     assert_eq!(
-        fs::read(fix.path("repo/.claude/CLAUDE.md")).unwrap(),
+        fs::read(fix.path("home/.claude/CLAUDE.md")).unwrap(),
         source
     );
     assert_eq!(
-        fs::read(fix.path("repo/.claude/CLAUDE-extra.md")).unwrap(),
+        fs::read(fix.path("home/.claude/CLAUDE-extra.md")).unwrap(),
         source
     );
     let ledger: Value = serde_json::from_str(
-        &fs::read_to_string(fix.path("repo/.claude/.agents-managed.json")).unwrap(),
+        &fs::read_to_string(fix.path("home/.claude/.agents-managed.json")).unwrap(),
     )
     .unwrap();
     assert!(ledger["CLAUDE.md"].is_string());
@@ -1165,17 +1207,17 @@ fn harness_fanout_without_a_harness_map_is_a_machine_fatal() {
 fn a_foreign_file_in_a_rules_directory_is_never_touched() {
     let fix = Fixture::new("rules-foreign");
     copy_channel_tree(&fix);
-    fix.write("repo/.claude/rules/foreign.md", "mine\n");
+    fix.write("home/.claude/rules/foreign.md", "mine\n");
     fix.setup(json!({
         "sources": {"v": {"path": "vendor", "select": ["rules"]}},
         "fanout": [{"target": "claude"}]
     }));
     applied(&loadout(&fix.repo(), &["apply"]));
     assert_eq!(
-        fs::read_to_string(fix.path("repo/.claude/rules/foreign.md")).unwrap(),
+        fs::read_to_string(fix.path("home/.claude/rules/foreign.md")).unwrap(),
         "mine\n"
     );
-    assert!(fix.path("repo/.claude/rules/foo.md").is_file());
+    assert!(fix.path("home/.claude/rules/foo.md").is_file());
 }
 
 #[test]
@@ -1187,15 +1229,15 @@ fn a_deselected_rule_is_retired_and_the_ledger_is_cleaned() {
         "fanout": [{"target": "claude"}]
     }));
     applied(&loadout(&fix.repo(), &["apply"]));
-    assert!(fix.path("repo/.claude/rules/foo.md").is_file());
+    assert!(fix.path("home/.claude/rules/foo.md").is_file());
 
     fix.setup(json!({
         "sources": {"v": {"path": "vendor", "select": ["skills"]}},
         "fanout": [{"target": "claude"}]
     }));
     applied(&loadout(&fix.repo(), &["apply"]));
-    assert!(fix.gone("repo/.claude/rules/foo.md"));
-    assert!(fix.gone("repo/.claude/rules/.agents-managed.json"));
+    assert!(fix.gone("home/.claude/rules/foo.md"));
+    assert!(fix.gone("home/.claude/rules/.agents-managed.json"));
 }
 
 #[test]
@@ -1207,11 +1249,11 @@ fn rules_drift_is_overwritten_on_the_next_apply() {
         "fanout": [{"target": "claude"}]
     }));
     applied(&loadout(&fix.repo(), &["apply"]));
-    fs::write(fix.path("repo/.claude/rules/foo.md"), "user edit\n").unwrap();
+    fs::write(fix.path("home/.claude/rules/foo.md"), "user edit\n").unwrap();
     let j = applied(&loadout(&fix.repo(), &["apply"]));
     assert_eq!(j["installed"], 1);
     assert_eq!(
-        fs::read_to_string(fix.path("repo/.claude/rules/foo.md")).unwrap(),
+        fs::read_to_string(fix.path("home/.claude/rules/foo.md")).unwrap(),
         "rule bytes\n"
     );
 }
