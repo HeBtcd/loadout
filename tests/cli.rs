@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const BIN: &str = env!("CARGO_BIN_EXE_skill-loadout");
+const BIN: &str = env!("CARGO_BIN_EXE_loadout");
 
 struct Out {
     code: i32,
@@ -18,7 +18,7 @@ fn loadout(repo: &Path, args: &[&str]) -> Out {
 
 fn loadout_stdin(repo: &Path, args: &[&str], stdin: Option<&str>) -> Out {
     let mut cmd = Command::new(BIN);
-    let no_home = std::env::temp_dir().join("skill-loadout-test-no-home");
+    let no_home = std::env::temp_dir().join("loadout-test-no-home");
     cmd.arg("--repo")
         .arg(repo)
         .args(args)
@@ -31,7 +31,7 @@ fn loadout_stdin(repo: &Path, args: &[&str], stdin: Option<&str>) -> Out {
     if stdin.is_some() {
         cmd.stdin(Stdio::piped());
     }
-    let mut child = cmd.spawn().expect("spawn skill-loadout");
+    let mut child = cmd.spawn().expect("spawn loadout");
     if let Some(text) = stdin {
         child
             .stdin
@@ -40,7 +40,7 @@ fn loadout_stdin(repo: &Path, args: &[&str], stdin: Option<&str>) -> Out {
             .write_all(text.as_bytes())
             .expect("write stdin");
     }
-    let out = child.wait_with_output().expect("wait for skill-loadout");
+    let out = child.wait_with_output().expect("wait for loadout");
     Out {
         code: out.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -88,8 +88,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str) -> Fixture {
-        let root =
-            std::env::temp_dir().join(format!("skill-loadout-{}-{name}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("loadout-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("create fixture");
         Fixture { root }
@@ -232,7 +231,7 @@ fn decl_error(fix: &Fixture, decl: Value, needle: &str) {
 fn version_flag_prints_the_version() {
     let out = Command::new(BIN).arg("-V").output().expect("run -V");
     assert_eq!(out.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&out.stdout).starts_with("skill-loadout "));
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("loadout "));
 }
 
 #[test]

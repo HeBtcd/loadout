@@ -1,11 +1,11 @@
 ---
-name: skill-loadout
-description: "Drive the skill-loadout synchronizer: declare sources and windows in setup.json, then compose its JSON verbs to catalog, plan, apply, and observe skill installs. Use when installing, updating, or auditing agent skills across harness directories."
+name: loadout
+description: "Drive the loadout synchronizer: declare sources and windows in setup.json, then compose its JSON verbs to catalog, plan, apply, and observe skill installs. Use when installing, updating, or auditing agent skills across harness directories."
 ---
 
-# Skill Loadout
+# Loadout
 
-skill-loadout installs skills, commands, rules, and instructions from declared sources into harness window directories (the folders agent tools load skills from). One binary, algebraic subcommands, and every command prints one JSON document to stdout. Exit codes: 0 success, 1 failure (fatal diagnostics, refusal, error), 2 bad arguments. There is no --help and no --json.
+loadout installs skills, commands, rules, and instructions from declared sources into harness window directories (the folders agent tools load skills from). One binary, algebraic subcommands, and every command prints one JSON document to stdout. Exit codes: 0 success, 1 failure (fatal diagnostics, refusal, error), 2 bad arguments. There is no --help and no --json.
 
 ## Declare
 
@@ -49,12 +49,12 @@ Diagnostics are `{level: "fatal"|"warn", msg}`; a fatal exits 1 and a write is r
 ## Compose
 
 ```sh
-skill-loadout --repo . fetch
-skill-loadout --repo . catalog > catalog.json   # read offerings, refine select
-skill-loadout --repo . plan > plan.json
-skill-loadout --repo . apply-plan plan.json --dry-run
-skill-loadout --repo . apply-plan plan.json
-skill-loadout --repo . observe                  # verify the windows
+loadout --repo . fetch
+loadout --repo . catalog > catalog.json   # read offerings, refine select
+loadout --repo . plan > plan.json
+loadout --repo . apply-plan plan.json --dry-run
+loadout --repo . apply-plan plan.json
+loadout --repo . observe                  # verify the windows
 ```
 
 Feed `plan` output to `apply-plan` unchanged: apply refuses a document whose repo, windows, or change targets do not match the declaration and managed roots, so treat the document as inspectable, not as a template.

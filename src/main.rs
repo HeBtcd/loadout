@@ -52,7 +52,7 @@ fn main() {
 fn run(cmd: Cmd) -> io::Result<i32> {
     match cmd {
         Cmd::Version => {
-            println!("skill-loadout {VERSION}");
+            println!("loadout {VERSION}");
             Ok(0)
         }
         Cmd::Apply { common, dry } => {
