@@ -1699,3 +1699,134 @@ fn a_bare_fanout_string_matching_a_harness_id_warns() {
         "expected the trap warning, got: {j}"
     );
 }
+
+#[test]
+fn shared_root_instruction_foreign_is_caught_by_plan_and_dry_run() {
+    let fix = Fixture::new("shared-root-inst-foreign");
+    copy_channel_tree(&fix);
+    fix.write("repo/CLAUDE.md", "handwritten claude instructions\n");
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["instructions"]}},
+        "fanout": [
+            {"target": "claude", "base": "repo"},
+            {"target": "gemini", "base": "repo"}
+        ]
+    }));
+
+    let plan = loadout(&fix.repo(), &["plan"]);
+    assert_eq!(plan.code, 1, "plan must exit 1 on shadowed root file");
+    assert!(
+        msgs(&doc(&plan)["plan"])
+            .iter()
+            .any(|m| m.contains("Foreign entry blocks")),
+        "plan missed foreign CLAUDE.md: {}",
+        plan.stdout
+    );
+
+    let dry = loadout(&fix.repo(), &["apply", "--dry-run"]);
+    assert_eq!(dry.code, 0);
+    assert!(msgs(&doc(&dry))
+        .iter()
+        .any(|m| m.contains("Foreign entry blocks")));
+
+    let res = refused(&loadout(&fix.repo(), &["apply"]));
+    assert!(msgs(&res)
+        .iter()
+        .any(|m| m.contains("Foreign entry blocks")));
+    assert_eq!(
+        fs::read_to_string(fix.path("repo/CLAUDE.md")).unwrap(),
+        "handwritten claude instructions\n"
+    );
+    assert!(fix.gone("repo/GEMINI.md"));
+}
+
+#[test]
+fn same_name_command_and_rule_do_not_cross_satisfy() {
+    let fix = Fixture::new("same-name-cmd-rule");
+    fix.write("repo/vendor/commands/review.md", "command bytes\n");
+    fix.write("repo/vendor/rules/review.md", "rule bytes\n");
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["commands", "rules"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+
+    applied(&loadout(&fix.repo(), &["apply"]));
+    let rule_path = fix.path("home/.claude/rules/review.md");
+    assert_eq!(fs::read_to_string(&rule_path).unwrap(), "rule bytes\n");
+
+    // Overwrite rule with command bytes; must NOT look satisfied via commands map.
+    fs::write(&rule_path, "command bytes\n").unwrap();
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert_eq!(fs::read_to_string(&rule_path).unwrap(), "rule bytes\n");
+}
+
+#[test]
+fn instructions_respect_disabled_and_window_filters() {
+    let fix = Fixture::new("inst-filters");
+    copy_channel_tree(&fix);
+    fix.write("repo/vendor/skills/alpha/SKILL.md", "---\nname: alpha\n---\n");
+
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "disabled": ["AGENTS"],
+        "fanout": [{"target": "claude", "base": "repo"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(fix.gone("repo/CLAUDE.md"));
+    assert!(fix.path("repo/.claude/skills/alpha/SKILL.md").is_file());
+
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude", "base": "repo", "only": ["alpha"]}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(fix.gone("repo/CLAUDE.md"));
+
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude", "base": "repo", "exclude": ["AGENTS"]}]
+    }));
+    let res = applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(
+        !msgs(&res).iter().any(|m| m.contains("Filter names no installed")),
+        "AGENTS should be a known filter target: {:?}",
+        msgs(&res)
+    );
+    assert!(fix.gone("repo/CLAUDE.md"));
+    assert!(fix.path("repo/.claude/skills/alpha/SKILL.md").is_file());
+}
+
+#[test]
+fn strict_schema_rejects_unknown_keys_and_path_base() {
+    let fix = Fixture::new("strict-schema");
+    fix.write("repo/vendor/skills/alpha/SKILL.md", "---\nname: alpha\n---\n");
+    decl_error(
+        &fix,
+        json!({"sources": {}, "bogus": 1}),
+        "Unknown key in setup.json",
+    );
+    decl_error(
+        &fix,
+        json!({"sources": {"v": {"path": "vendor", "select": ["*"], "extra": true}}}),
+        "Unknown key in setup.json source v",
+    );
+    decl_error(
+        &fix,
+        json!({"sources": {}, "fanout": [{"path": "out", "extra": 1}]}),
+        "Unknown key in setup.json fanout",
+    );
+    decl_error(
+        &fix,
+        json!({"sources": {}, "fanout": [{"path": "out", "base": "repo"}]}),
+        "base entry is only valid for target entries",
+    );
+
+    // Corrupted harnesses.json must not break pure path-based declarations.
+    fix.write("repo/harnesses.json", "{ not valid json");
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"path": "out/skills"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(is_link(&fix.path("repo/out/skills/alpha")));
+}

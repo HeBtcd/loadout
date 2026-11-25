@@ -57,12 +57,15 @@ pub fn load(
     let config = Config::parse(&text, repo)?;
     let harnesses = config::load_harnesses(repo, config.needs_harnesses());
     let fetch_diagnostics = engine::fetch(&config)?;
-    let (declared, _) = engine::observe_windows(&config, repo, &[], &harnesses);
+    let (declared, mut declared_diags) =
+        engine::observe_declared_windows(&config, repo, &harnesses);
     let state = load_state(repo)?;
     let retired = retire(&declared, &state);
+    let all_windows =
+        engine::append_retired_windows(declared.clone(), &retired, &mut declared_diags);
     let mut plan = engine::decide(
         &config,
-        engine::observe(repo, &config, &retired, &state.roots, &harnesses)?,
+        engine::observe(repo, &config, all_windows, declared_diags, &state.roots)?,
     );
     plan.diagnostics.splice(0..0, fetch_diagnostics);
     Ok((config, declared, plan, state.roots))

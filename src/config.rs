@@ -179,7 +179,7 @@ pub enum CommandsDir {
 #[derive(Clone)]
 pub enum FanoutAddress {
     Path(String),
-    Target(String),
+    Target { id: String, base: Base },
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -195,18 +195,21 @@ pub struct Fanout {
     pub exclude: Vec<String>,
     pub commands: CommandsDir,
     pub copies: Option<bool>,
-    pub base: Base,
 }
 
 impl Fanout {
     pub fn copies(&self) -> bool {
-        self.copies.unwrap_or(self.base == Base::Repo)
+        self.copies.unwrap_or(matches!(
+            self.address,
+            FanoutAddress::Target {
+                base: Base::Repo,
+                ..
+            }
+        ))
     }
-}
 
-impl Fanout {
     pub fn needs_harnesses(&self) -> bool {
-        matches!(self.address, FanoutAddress::Target(_))
+        matches!(self.address, FanoutAddress::Target { .. })
     }
 }
 
@@ -235,6 +238,21 @@ pub struct Retired {
     pub copies: bool,
 }
 
+fn check_keys(
+    object: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    where_name: &str,
+) -> io::Result<()> {
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(io::Error::other(format!(
+                "Unknown key in {where_name}: {key}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Config {
     pub fn parse(text: &str, repo: &Path) -> io::Result<Config> {
         let root: Value = serde_json::from_str(text)
@@ -242,6 +260,11 @@ impl Config {
         let object = root
             .as_object()
             .ok_or_else(|| io::Error::other("setup.json must hold a JSON object"))?;
+        check_keys(
+            object,
+            &["sources", "disabled", "fanout", "discover"],
+            "setup.json",
+        )?;
         Ok(Config {
             sources: parse_sources(object.get("sources"), repo)?,
             disabled: string_list(object.get("disabled"))?,
@@ -309,6 +332,7 @@ fn harness_copy_layout(value: Option<&Value>, slot: &str) -> io::Result<Option<C
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Object(object)) => {
+            check_keys(object, &["dir", "ext"], &format!("harnesses.json {slot}"))?;
             let dir = match object.get("dir") {
                 Some(Value::String(text)) => RelPath::parse(text)
                     .map_err(|e| io::Error::other(format!("harnesses.json {slot}.dir: {e}")))?,
@@ -363,6 +387,19 @@ fn parse_harness(name: &str, value: &Value) -> io::Result<Harness> {
     let object = value.as_object().ok_or_else(|| {
         io::Error::other(format!("harnesses.json harness {name} must be an object"))
     })?;
+    check_keys(
+        object,
+        &[
+            "skills",
+            "commands",
+            "rules",
+            "agents",
+            "instructions",
+            "detect",
+            "project",
+        ],
+        &format!("harnesses.json harness {name}"),
+    )?;
     Ok(Harness {
         skills: harness_path(object.get("skills"), "skills")?,
         commands: harness_copy_layout(object.get("commands"), "commands")?,
@@ -375,6 +412,11 @@ fn parse_harness(name: &str, value: &Value) -> io::Result<Harness> {
 }
 
 fn harness_slots(object: &serde_json::Map<String, Value>) -> io::Result<Slots> {
+    check_keys(
+        object,
+        &["skills", "commands", "rules", "agents", "instructions"],
+        "harnesses.json project",
+    )?;
     Ok(Slots {
         skills: harness_path(object.get("skills"), "skills")?,
         commands: harness_copy_layout(object.get("commands"), "commands")?,
@@ -405,6 +447,7 @@ fn harness_detect(value: Option<&Value>) -> io::Result<Detect> {
     let object = value
         .as_object()
         .ok_or_else(|| io::Error::other("harnesses.json detect must be an object"))?;
+    check_keys(object, &["paths", "bins"], "harnesses.json detect")?;
     for raw in string_list(object.get("paths"))? {
         detect.paths.push(
             RelPath::parse(&raw)
@@ -428,6 +471,7 @@ fn parse_harnesses(text: &str) -> io::Result<BTreeMap<String, Harness>> {
     let object = root
         .as_object()
         .ok_or_else(|| io::Error::other("harnesses.json must hold a JSON object"))?;
+    check_keys(object, &["version", "harnesses"], "harnesses.json")?;
     match object.get("version") {
         Some(Value::Number(n)) if n.as_u64() == Some(1) => {}
         other => {
@@ -479,7 +523,8 @@ pub fn load_harnesses(repo: &Path, needed: bool) -> Harnesses {
         .and_then(|text| parse_harnesses(&text).map_err(|e| e.to_string()));
     match parsed {
         Ok(harnesses) => Harnesses::Ready(harnesses),
-        Err(e) => Harnesses::Error(e),
+        Err(e) if needed => Harnesses::Error(e),
+        Err(_) => Harnesses::Unused,
     }
 }
 
@@ -496,6 +541,16 @@ fn commands_dir_of(value: Option<&Value>) -> io::Result<CommandsDir> {
 
 fn parse_fanout(value: Option<&Value>) -> io::Result<Vec<Fanout>> {
     let entry = |item: &Value| -> io::Result<Fanout> {
+        if let Some(obj) = item.as_object() {
+            check_keys(
+                obj,
+                &[
+                    "path", "target", "only", "exclude", "commands", "copies", "base",
+                ],
+                "setup.json fanout",
+            )?;
+        }
+        let base_val = item.get("base");
         let address = match (item, text_of(item.get("path")), text_of(item.get("target"))) {
             (Value::String(path), _, _) => FanoutAddress::Path(path.clone()),
             (Value::Object(_), Some(_), Some(_)) => {
@@ -503,8 +558,27 @@ fn parse_fanout(value: Option<&Value>) -> io::Result<Vec<Fanout>> {
                     "a fanout entry names a path or a target, not both",
                 ))
             }
-            (Value::Object(_), Some(path), _) => FanoutAddress::Path(path),
-            (Value::Object(_), None, Some(id)) => FanoutAddress::Target(id),
+            (Value::Object(_), Some(path), _) => {
+                if base_val.is_some() {
+                    return Err(io::Error::other(
+                        "a fanout base entry is only valid for target entries",
+                    ));
+                }
+                FanoutAddress::Path(path)
+            }
+            (Value::Object(_), None, Some(id)) => {
+                let base = match base_val {
+                    None => Base::Home,
+                    Some(Value::String(text)) if text == "home" => Base::Home,
+                    Some(Value::String(text)) if text == "repo" => Base::Repo,
+                    Some(other) => {
+                        return Err(io::Error::other(format!(
+                            "a fanout base entry must be \"home\" or \"repo\": {other}"
+                        )))
+                    }
+                };
+                FanoutAddress::Target { id, base }
+            }
             (Value::Object(_), None, None) => {
                 return Err(io::Error::other("a fanout entry needs a path or a target"))
             }
@@ -519,23 +593,12 @@ fn parse_fanout(value: Option<&Value>) -> io::Result<Vec<Fanout>> {
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err(io::Error::other("a fanout copies entry must be a boolean")),
         };
-        let base = match item.get("base") {
-            None => Base::Home,
-            Some(Value::String(text)) if text == "home" => Base::Home,
-            Some(Value::String(text)) if text == "repo" => Base::Repo,
-            Some(other) => {
-                return Err(io::Error::other(format!(
-                    "a fanout base entry must be \"home\" or \"repo\": {other}"
-                )))
-            }
-        };
         Ok(Fanout {
             address,
             only: string_list(item.get("only"))?,
             exclude: string_list(item.get("exclude"))?,
             commands: commands_dir_of(item.get("commands"))?,
             copies,
-            base,
         })
     };
     match value {
@@ -621,8 +684,16 @@ fn parse_sources(value: Option<&Value>, repo: &Path) -> io::Result<Vec<Source>> 
     };
     let mut slugs: Vec<String> = Vec::new();
     for (name, spec) in map {
-        let url = text_of(spec.get("url"));
-        let local = text_of(spec.get("path"));
+        let obj = spec.as_object().ok_or_else(|| {
+            io::Error::other(format!("Source entry must be an object: {name}"))
+        })?;
+        check_keys(
+            obj,
+            &["url", "revision", "path", "select"],
+            &format!("setup.json source {name}"),
+        )?;
+        let url = text_of(obj.get("url"));
+        let local = text_of(obj.get("path"));
         if url.is_some() == local.is_some() {
             return Err(io::Error::other(format!(
                 "Source names exactly one of url or path: {name}"
@@ -630,7 +701,7 @@ fn parse_sources(value: Option<&Value>, repo: &Path) -> io::Result<Vec<Source>> 
         }
         let (origin, path) = match (url, local) {
             (Some(url), None) => {
-                let revision = text_of(spec.get("revision")).unwrap_or_default();
+                let revision = text_of(obj.get("revision")).unwrap_or_default();
                 if !is_commit_id(&revision) {
                     return Err(io::Error::other(format!(
                         "Source revision must be a full 40 character commit id: {name}"
@@ -666,7 +737,7 @@ fn parse_sources(value: Option<&Value>, repo: &Path) -> io::Result<Vec<Source>> 
         sources.push(Source {
             name: name.clone(),
             origin,
-            select: parse_select(string_list(spec.get("select"))?, name)?,
+            select: parse_select(string_list(obj.get("select"))?, name)?,
             path,
         });
     }
