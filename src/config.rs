@@ -334,7 +334,7 @@ fn parse_harnesses(text: &str) -> io::Result<BTreeMap<String, Harness>> {
     Ok(out)
 }
 
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     std::env::var_os(key).map(PathBuf::from)
 }

@@ -1574,7 +1574,13 @@ pub fn observe_windows(
                     )));
                     continue;
                 };
-                let join = |rel: &config::RelPath| fs_ops::normalize(&repo.join(rel.path()));
+                let Some(home) = config::home_dir() else {
+                    diagnostics.push(Diagnostic::fatal(
+                        "Cannot resolve the home directory for a target fanout",
+                    ));
+                    continue;
+                };
+                let join = |rel: &config::RelPath| fs_ops::normalize(&home.join(rel.path()));
                 let skills = harness.skills.as_ref().map(join);
                 let commands = match &entry.commands {
                     config::CommandsDir::Default => harness
