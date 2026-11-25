@@ -1451,3 +1451,111 @@ fn uninstalling_a_harness_retires_what_was_installed() {
 "
     );
 }
+
+#[test]
+fn project_base_targets_resolve_against_the_repo() {
+    let fix = Fixture::new("project-base");
+    copy_channel_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude", "base": "repo"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(fix.path("repo/.claude/skills/alpha").is_dir());
+    assert!(fix.gone("home/.claude"));
+}
+
+#[test]
+fn project_base_copies_by_default() {
+    let fix = Fixture::new("project-copies-default");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude", "base": "repo"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    let alpha = fix.path("repo/.claude/skills/alpha");
+    assert!(
+        alpha.is_dir() && !is_link(&alpha),
+        "project windows default to copies"
+    );
+    assert!(fix
+        .path("repo/.claude/skills/.agents-managed.json")
+        .is_file());
+}
+
+#[test]
+fn project_base_copies_can_be_overridden_to_links() {
+    let fix = Fixture::new("project-copies-override");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude", "base": "repo", "copies": false}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(is_link(&fix.path("repo/.claude/skills/alpha")));
+    assert!(fix.gone("repo/.claude/skills/.agents-managed.json"));
+}
+
+#[test]
+fn project_instructions_land_at_the_repo_root_with_a_ledger() {
+    let fix = Fixture::new("project-instructions");
+    copy_channel_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["instructions"]}},
+        "fanout": [{"target": "claude", "base": "repo"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    let source = fs::read(fix.path("repo/vendor/instructions/AGENTS.md")).unwrap();
+    assert_eq!(fs::read(fix.path("repo/CLAUDE.md")).unwrap(), source);
+    let ledger: Value =
+        serde_json::from_str(&fs::read_to_string(fix.path("repo/.agents-managed.json")).unwrap())
+            .unwrap();
+    assert!(ledger["CLAUDE.md"].is_string());
+}
+
+#[test]
+fn a_target_without_a_project_layout_warns_and_is_skipped() {
+    let fix = Fixture::new("project-no-layout");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "devin", "base": "repo"}]
+    }));
+    let j = applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(msgs(&j)
+        .iter()
+        .any(|m| m.contains("no project layout") && m.contains("devin")));
+    assert!(fix.gone("repo/.devin"));
+}
+
+#[test]
+fn project_rules_follow_the_harness_extension() {
+    let fix = Fixture::new("project-rules-rename");
+    copy_channel_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["rules"]}},
+        "fanout": [{"target": "cursor", "base": "repo"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    let copied = fix.path("repo/.cursor/rules/foo.mdc");
+    assert!(copied.is_file());
+    assert!(fix.gone("repo/.cursor/rules/foo.md"));
+    assert_eq!(
+        fs::read(copied).unwrap(),
+        fs::read(fix.path("repo/vendor/rules/foo.md")).unwrap()
+    );
+}
+
+#[test]
+fn machine_base_remains_the_default() {
+    let fix = Fixture::new("base-default-home");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(is_link(&fix.path("home/.claude/skills/alpha")));
+    assert!(fix.gone("repo/.claude"));
+}

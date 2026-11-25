@@ -47,6 +47,14 @@ Use these official documentation locations as the evidence base. Fetch the curre
 9. `instructions` lists only files the harness actually reads. Do not list project-root files that are not relative to a dotdir-backed fanout location when the fanout base would make the write incorrect. Do not list merely conventional or compatibility locations.
 10. When evidence is incomplete or contradictory, omit the slot. Absence is recoverable because a later regeneration can add it; wrong writes are not recoverable.
 
+## Project layouts
+
+Each harness may carry a `project` object with the same slot shape, describing locations relative to a repository root. Project support is a separate fact, never a derivation: machine slots do not imply project slots, because vendors document project behavior independently and shared conventions differ between the two scopes. Extract project slots from vendor evidence about repository-level reading alone.
+
+1. Root files such as `CLAUDE.md`, `AGENTS.md`, or `GEMINI.md` belong only in project instructions. They have no machine-scope meaning.
+2. When a harness reads the same contract at both project root and a project dotdir, prefer the location the vendor documents as primary. Listing both writes duplicate bytes the harness may concatenate twice.
+3. Omit `project` entirely when project-level evidence is missing or contradictory. A fanout entry requesting a project base then warns and writes nothing, which is recoverable.
+
 ## Detection evidence
 
 Each harness may carry a `detect` object listing how discovery recognizes an installation: `bins` names bare commands looked up on PATH, `paths` names fanout-base-relative files or directories. Either kind of evidence marks the harness as installed.

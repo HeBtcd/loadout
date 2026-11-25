@@ -23,7 +23,17 @@
       },
       "instructions": [
         ".claude/CLAUDE.md"
-      ]
+      ],
+      "project": {
+        "skills": ".claude/skills",
+        "rules": {
+          "dir": ".claude/rules",
+          "ext": ".md"
+        },
+        "instructions": [
+          "CLAUDE.md"
+        ]
+      }
     },
     "cline": {
       "skills": ".agents/skills",
@@ -40,7 +50,12 @@
       },
       "instructions": [
         ".codex/AGENTS.md"
-      ]
+      ],
+      "project": {
+        "instructions": [
+          "AGENTS.md"
+        ]
+      }
     },
     "copilot": {
       "skills": ".github/skills",
@@ -50,7 +65,16 @@
       },
       "instructions": [
         ".github/copilot-instructions.md"
-      ]
+      ],
+      "project": {
+        "rules": {
+          "dir": ".github/instructions",
+          "ext": ".instructions.md"
+        },
+        "instructions": [
+          ".github/copilot-instructions.md"
+        ]
+      }
     },
     "cursor": {
       "skills": ".cursor/skills",
@@ -61,6 +85,15 @@
       "rules": {
         "dir": ".cursor/rules",
         "ext": ".mdc"
+      },
+      "project": {
+        "rules": {
+          "dir": ".cursor/rules",
+          "ext": ".mdc"
+        },
+        "instructions": [
+          "AGENTS.md"
+        ]
       }
     },
     "devin": {
@@ -74,7 +107,12 @@
       "skills": ".agents/skills",
       "instructions": [
         ".gemini/GEMINI.md"
-      ]
+      ],
+      "project": {
+        "instructions": [
+          "GEMINI.md"
+        ]
+      }
     },
     "github": {
       "skills": ".github/skills"
