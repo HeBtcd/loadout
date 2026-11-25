@@ -1,9 +1,99 @@
+use std::collections::BTreeMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::fs_ops;
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RelPath(PathBuf);
+
+impl RelPath {
+    fn parse(text: &str) -> io::Result<RelPath> {
+        if text.is_empty() {
+            return Err(io::Error::other("harness path is empty"));
+        }
+        let path = Path::new(text);
+        if path.is_absolute()
+            || path.components().any(|part| {
+                matches!(
+                    part,
+                    Component::Prefix(_)
+                        | Component::RootDir
+                        | Component::CurDir
+                        | Component::ParentDir
+                )
+            })
+        {
+            return Err(io::Error::other(format!(
+                "harness path is not a normalized relative path: {text}"
+            )));
+        }
+        Ok(RelPath(fs_ops::normalize(path)))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Ext(String);
+
+impl Ext {
+    fn parse(text: &str) -> io::Result<Ext> {
+        if text.starts_with('.') && text.len() > 1 {
+            Ok(Ext(text.to_owned()))
+        } else {
+            Err(io::Error::other(format!(
+                "harness extension must start with a dot: {text}"
+            )))
+        }
+    }
+
+    pub fn markdown() -> Ext {
+        Ext(".md".to_owned())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Serialize for Ext {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Ext {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Ext, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Ext::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone)]
+pub struct CopyLayout {
+    pub dir: RelPath,
+    pub ext: Ext,
+}
+
+#[derive(Clone)]
+pub struct Harness {
+    pub skills: Option<RelPath>,
+    pub commands: Option<CopyLayout>,
+    pub rules: Option<CopyLayout>,
+    pub instructions: Vec<RelPath>,
+}
+
+pub enum Harnesses {
+    Unused,
+    Ready(BTreeMap<String, Harness>),
+    Error(String),
+}
 
 #[derive(Clone)]
 pub enum Origin {
@@ -59,55 +149,31 @@ fn parse_select(raws: Vec<String>, name: &str) -> io::Result<Vec<Select>> {
     Ok(select)
 }
 
-const TARGETS: &[(&str, &str, Option<&str>)] = &[
-    ("agents", ".agents/skills", Some("commands")),
-    ("claude", ".claude/skills", Some("commands")),
-    ("codex", ".agents/skills", Some("commands")),
-    ("cursor", ".cursor/skills", Some("commands")),
-    ("windsurf", ".windsurf/skills", Some("workflows")),
-    ("opencode", ".opencode/skills", Some("commands")),
-    ("kiro", ".kiro/skills", None),
-    ("grok", ".grok/skills", None),
-    ("github", ".github/skills", None),
-    ("copilot", ".github/skills", None),
-    ("devin", ".devin/skills", None),
-    ("amp", ".agents/skills", None),
-    ("cline", ".agents/skills", None),
-    ("gemini", ".agents/skills", None),
-    ("goose", ".agents/skills", None),
-    ("junie", ".agents/skills", None),
-    ("warp", ".agents/skills", None),
-    ("zed", ".agents/skills", None),
-];
-
 pub const DEFAULT_WINDOW: &str = ".agents/skills";
 
-fn target(id: &str) -> io::Result<(&'static str, Option<&'static str>)> {
-    (TARGETS.iter().find(|(known, _, _)| *known == id))
-        .map(|(_, dir, commands)| (*dir, *commands))
-        .ok_or_else(|| {
-            io::Error::other(format!(
-                "Unknown target: {id}. Known: {}",
-                TARGETS
-                    .iter()
-                    .map(|(id, _, _)| *id)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))
-        })
-}
-
 pub enum CommandsDir {
+    Default,
     Name(String),
     Off,
 }
 
+pub enum FanoutAddress {
+    Path(String),
+    Target(String),
+}
+
 pub struct Fanout {
-    pub path: String,
+    pub address: FanoutAddress,
     pub only: Vec<String>,
     pub exclude: Vec<String>,
     pub commands: CommandsDir,
     pub copies: bool,
+}
+
+impl Fanout {
+    pub fn needs_harnesses(&self) -> bool {
+        matches!(self.address, FanoutAddress::Target(_))
+    }
 }
 
 pub struct Config {
@@ -116,15 +182,15 @@ pub struct Config {
     pub fanout: Vec<Fanout>,
 }
 
-pub enum Retired {
-    Window {
-        dir: PathBuf,
-        commands_dir: Option<PathBuf>,
-        copies: bool,
-    },
-    CommandsDir {
-        dir: PathBuf,
-    },
+impl Config {
+    pub fn needs_harnesses(&self) -> bool {
+        self.fanout.iter().any(Fanout::needs_harnesses)
+    }
+}
+
+pub struct Retired {
+    pub dir: PathBuf,
+    pub copies: bool,
 }
 
 impl Config {
@@ -160,12 +226,147 @@ pub fn string_list(value: Option<&Value>) -> io::Result<Vec<String>> {
     }
 }
 
-fn commands_dir_of(default: Option<&str>, value: Option<&Value>) -> io::Result<CommandsDir> {
+fn harness_path(value: Option<&Value>, slot: &str) -> io::Result<Option<RelPath>> {
     match value {
-        None => Ok(match default {
-            Some(name) => CommandsDir::Name(name.to_owned()),
-            None => CommandsDir::Off,
-        }),
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => RelPath::parse(text)
+            .map(Some)
+            .map_err(|e| io::Error::other(format!("harnesses.json {slot}: {e}"))),
+        Some(other) => Err(io::Error::other(format!(
+            "harnesses.json {slot} must be a path string: {other}"
+        ))),
+    }
+}
+
+fn harness_copy_layout(value: Option<&Value>, slot: &str) -> io::Result<Option<CopyLayout>> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(object)) => {
+            let dir = match object.get("dir") {
+                Some(Value::String(text)) => RelPath::parse(text)
+                    .map_err(|e| io::Error::other(format!("harnesses.json {slot}.dir: {e}")))?,
+                other => {
+                    return Err(io::Error::other(format!(
+                        "harnesses.json {slot} needs a dir path string: {other:?}"
+                    )))
+                }
+            };
+            let ext = match object.get("ext") {
+                Some(Value::String(text)) => Ext::parse(text)
+                    .map_err(|e| io::Error::other(format!("harnesses.json {slot}.ext: {e}")))?,
+                other => {
+                    return Err(io::Error::other(format!(
+                        "harnesses.json {slot} needs an ext string: {other:?}"
+                    )))
+                }
+            };
+            Ok(Some(CopyLayout { dir, ext }))
+        }
+        Some(other) => Err(io::Error::other(format!(
+            "harnesses.json {slot} must be an object: {other}"
+        ))),
+    }
+}
+
+fn harness_instructions(value: Option<&Value>) -> io::Result<Vec<RelPath>> {
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut paths = items
+                .iter()
+                .map(|item| match item {
+                    Value::String(text) => RelPath::parse(text)
+                        .map_err(|e| io::Error::other(format!("harnesses.json instructions: {e}"))),
+                    other => Err(io::Error::other(format!(
+                        "harnesses.json instructions must hold path strings: {other}"
+                    ))),
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            paths.sort();
+            paths.dedup();
+            Ok(paths)
+        }
+        Some(other) => Err(io::Error::other(format!(
+            "harnesses.json instructions must be a list: {other}"
+        ))),
+    }
+}
+
+fn parse_harness(name: &str, value: &Value) -> io::Result<Harness> {
+    let object = value.as_object().ok_or_else(|| {
+        io::Error::other(format!("harnesses.json harness {name} must be an object"))
+    })?;
+    Ok(Harness {
+        skills: harness_path(object.get("skills"), "skills")?,
+        commands: harness_copy_layout(object.get("commands"), "commands")?,
+        rules: harness_copy_layout(object.get("rules"), "rules")?,
+        instructions: harness_instructions(object.get("instructions"))?,
+    })
+}
+
+fn parse_harnesses(text: &str) -> io::Result<BTreeMap<String, Harness>> {
+    let root: Value = serde_json::from_str(text)
+        .map_err(|e| io::Error::other(format!("harnesses.json is not valid JSON: {e}")))?;
+    let object = root
+        .as_object()
+        .ok_or_else(|| io::Error::other("harnesses.json must hold a JSON object"))?;
+    match object.get("version") {
+        Some(Value::Number(n)) if n.as_u64() == Some(1) => {}
+        other => {
+            return Err(io::Error::other(format!(
+                "harnesses.json holds an unsupported version: {other:?}"
+            )))
+        }
+    }
+    let harnesses = object
+        .get("harnesses")
+        .and_then(Value::as_object)
+        .ok_or_else(|| io::Error::other("harnesses.json needs a harnesses object"))?;
+    let mut out = BTreeMap::new();
+    for (name, value) in harnesses {
+        if name.is_empty() {
+            return Err(io::Error::other(
+                "harnesses.json holds an empty harness name",
+            ));
+        }
+        out.insert(name.clone(), parse_harness(name, value)?);
+    }
+    Ok(out)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(key).map(PathBuf::from)
+}
+
+pub fn load_harnesses(repo: &Path, needed: bool) -> Harnesses {
+    if !needed {
+        return Harnesses::Unused;
+    }
+    let repo_file = repo.join("harnesses.json");
+    let home_file = home_dir().map(|home| home.join(".agents").join("harnesses.json"));
+    let path = if repo_file.exists() {
+        Some(repo_file)
+    } else {
+        home_file.filter(|path| path.exists())
+    };
+    let Some(path) = path else {
+        return Harnesses::Error(
+            "harnesses.json not found; generate it with the harness-map skill".to_owned(),
+        );
+    };
+    let parsed = fs_ops::read_text(&path)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))
+        .and_then(|text| parse_harnesses(&text).map_err(|e| e.to_string()));
+    match parsed {
+        Ok(harnesses) => Harnesses::Ready(harnesses),
+        Err(e) => Harnesses::Error(e),
+    }
+}
+
+fn commands_dir_of(value: Option<&Value>) -> io::Result<CommandsDir> {
+    match value {
+        None => Ok(CommandsDir::Default),
         Some(Value::String(name)) if !name.is_empty() => Ok(CommandsDir::Name(name.clone())),
         Some(Value::Bool(false)) => Ok(CommandsDir::Off),
         Some(_) => Err(io::Error::other(
@@ -176,42 +377,34 @@ fn commands_dir_of(default: Option<&str>, value: Option<&Value>) -> io::Result<C
 
 fn parse_fanout(value: Option<&Value>) -> io::Result<Vec<Fanout>> {
     let entry = |item: &Value| -> io::Result<Fanout> {
-        let (path, default_commands) =
-            match (item, text_of(item.get("path")), text_of(item.get("target"))) {
-                (Value::String(path), _, _) => (path.clone(), Some("commands")),
-                (Value::Object(_), Some(_), Some(_)) => {
-                    return Err(io::Error::other(
-                        "a fanout entry names a path or a target, not both",
-                    ))
-                }
-                (Value::Object(_), Some(path), _) => (path, Some("commands")),
-                (Value::Object(_), None, Some(id)) => {
-                    let (dir, commands) = target(&id)?;
-                    (dir.to_owned(), commands)
-                }
-                (Value::Object(_), None, None) => {
-                    return Err(io::Error::other("a fanout entry needs a path or a target"))
-                }
-                _ => {
-                    return Err(io::Error::other(
-                        "a fanout entry must be a path or an object",
-                    ))
-                }
-            };
-        let copies = match item.get("copies") {
-            None => false,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => {
+        let address = match (item, text_of(item.get("path")), text_of(item.get("target"))) {
+            (Value::String(path), _, _) => FanoutAddress::Path(path.clone()),
+            (Value::Object(_), Some(_), Some(_)) => {
                 return Err(io::Error::other(
-                    "a fanout copies entry must be a boolean",
+                    "a fanout entry names a path or a target, not both",
+                ))
+            }
+            (Value::Object(_), Some(path), _) => FanoutAddress::Path(path),
+            (Value::Object(_), None, Some(id)) => FanoutAddress::Target(id),
+            (Value::Object(_), None, None) => {
+                return Err(io::Error::other("a fanout entry needs a path or a target"))
+            }
+            _ => {
+                return Err(io::Error::other(
+                    "a fanout entry must be a path or an object",
                 ))
             }
         };
+        let copies = match item.get("copies") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(io::Error::other("a fanout copies entry must be a boolean")),
+        };
         Ok(Fanout {
-            path,
+            address,
             only: string_list(item.get("only"))?,
             exclude: string_list(item.get("exclude"))?,
-            commands: commands_dir_of(default_commands, item.get("commands"))?,
+            commands: commands_dir_of(item.get("commands"))?,
             copies,
         })
     };

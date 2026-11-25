@@ -18,11 +18,14 @@ fn loadout(repo: &Path, args: &[&str]) -> Out {
 
 fn loadout_stdin(repo: &Path, args: &[&str], stdin: Option<&str>) -> Out {
     let mut cmd = Command::new(BIN);
+    let no_home = std::env::temp_dir().join("skill-loadout-test-no-home");
     cmd.arg("--repo")
         .arg(repo)
         .args(args)
         .env("GIT_ALLOW_PROTOCOL", "file")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("HOME", &no_home)
+        .env("USERPROFILE", &no_home)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if stdin.is_some() {
@@ -103,8 +106,15 @@ impl Fixture {
         fs::write(&path, text).expect("write fixture file");
         path
     }
+    fn harnesses(&self) {
+        self.write(
+            "repo/harnesses.json",
+            include_str!("fixtures/harnesses.json"),
+        );
+    }
     fn setup(&self, decl: Value) {
         self.write("repo/setup.json", &decl.to_string());
+        self.harnesses();
     }
     fn gone(&self, rel: &str) -> bool {
         fs::symlink_metadata(self.path(rel)).is_err()
@@ -127,6 +137,12 @@ fn source_tree(fix: &Fixture) {
         "---\nname: beta\n---\nbeta\n",
     );
     fix.write("repo/vendor/commands/review.md", "review things\n");
+}
+
+fn copy_channel_tree(fix: &Fixture) {
+    source_tree(fix);
+    fix.write("repo/vendor/rules/foo.md", "rule bytes\n");
+    fix.write("repo/vendor/instructions/AGENTS.md", "agent instructions\n");
 }
 
 #[cfg(windows)]
@@ -339,11 +355,10 @@ fn fanout_entries_are_validated() {
         json!({"fanout": [{"commands": false}]}),
         "needs a path or a target",
     );
-    decl_error(
-        &fix,
-        json!({"fanout": [{"target": "emacs"}]}),
-        "Unknown target",
-    );
+    fix.setup(json!({"fanout": [{"target": "emacs"}]}));
+    let out = loadout(&fix.repo(), &["apply"]);
+    let j = refused(&out);
+    assert!(msgs(&j).iter().any(|m| m.contains("Unknown target")));
     decl_error(
         &fix,
         json!({"fanout": [{"path": "w", "commands": 3}]}),
@@ -708,7 +723,9 @@ fn switching_between_links_and_copies_is_symmetric() {
     applied(&loadout(&fix.repo(), &["apply"]));
     assert!(fix.path("repo/.claude/skills/alpha").is_dir());
     assert!(!is_link(&fix.path("repo/.claude/skills/alpha")));
-    assert!(fix.path("repo/.claude/skills/.agents-managed.json").is_file());
+    assert!(fix
+        .path("repo/.claude/skills/.agents-managed.json")
+        .is_file());
 
     // Copies -> Links
     fix.setup(json!({
@@ -912,6 +929,7 @@ fn the_decl_flag_selects_a_declaration() {
         "fanout": [{"target": "claude"}]
     });
     let file = fix.write("alt.json", &decl.to_string());
+    fix.harnesses();
     applied(&loadout(
         &fix.repo(),
         &["apply", "--decl", file.to_str().unwrap()],
@@ -919,7 +937,13 @@ fn the_decl_flag_selects_a_declaration() {
     assert!(is_link(&fix.path("repo/.claude/skills/alpha")));
 
     let out = Command::new(BIN)
-        .args(["apply", "--repo", fix.repo().to_str().unwrap(), "--decl", file.to_str().unwrap()])
+        .args([
+            "apply",
+            "--repo",
+            fix.repo().to_str().unwrap(),
+            "--decl",
+            file.to_str().unwrap(),
+        ])
         .output()
         .expect("run post-verb flags");
     applied(&Out {
@@ -931,6 +955,7 @@ fn the_decl_flag_selects_a_declaration() {
     let fix = Fixture::new("decl-stdin");
     source_tree(&fix);
     fs::create_dir_all(fix.repo()).unwrap();
+    fix.harnesses();
     applied(&loadout_stdin(
         &fix.repo(),
         &["apply", "--decl", "-"],
@@ -1007,8 +1032,6 @@ fn git_sources_are_materialized_and_installed() {
             "init",
         ],
     );
-    // the binary fetches a raw sha with a blob filter; both need opt-ins on the
-    // upload-pack side
     git(&up, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
     git(&up, &["config", "uploadpack.allowFilter", "true"]);
     let sha = git(&up, &["rev-parse", "HEAD"]);
@@ -1026,5 +1049,162 @@ fn git_sources_are_materialized_and_installed() {
     assert_eq!(
         fs::read(fix.path("repo/.claude/commands/g.md")).unwrap(),
         fs::read(fix.path("repo/.sources/upstream/repo/commands/g.md")).unwrap()
+    );
+}
+
+#[test]
+fn rules_fanout_lands_copies_in_the_rules_directory() {
+    let fix = Fixture::new("rules-fanout");
+    copy_channel_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["rules"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    let copied = fix.path("repo/.claude/rules/foo.md");
+    assert!(copied.is_file() && !is_link(&copied));
+    assert_eq!(fs::read_to_string(copied).unwrap(), "rule bytes\n");
+    let ledger: Value = serde_json::from_str(
+        &fs::read_to_string(fix.path("repo/.claude/rules/.agents-managed.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(ledger["foo.md"].is_string());
+}
+
+#[test]
+fn cursor_rules_rename_markdown_to_mdc_without_changing_bytes() {
+    let fix = Fixture::new("rules-rename");
+    copy_channel_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["rules"]}},
+        "fanout": [{"target": "cursor"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    let copied = fix.path("repo/.cursor/rules/foo.mdc");
+    assert!(copied.is_file());
+    assert!(fix.gone("repo/.cursor/rules/foo.md"));
+    assert_eq!(
+        fs::read(copied).unwrap(),
+        fs::read(fix.path("repo/vendor/rules/foo.md")).unwrap()
+    );
+    let ledger: Value = serde_json::from_str(
+        &fs::read_to_string(fix.path("repo/.cursor/rules/.agents-managed.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(ledger["foo.mdc"].is_string());
+}
+
+#[test]
+fn instructions_fanout_writes_identical_bytes_to_every_listed_path() {
+    let fix = Fixture::new("instructions-fanout");
+    copy_channel_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["instructions"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    let mut harnesses: Value =
+        serde_json::from_str(include_str!("fixtures/harnesses.json")).unwrap();
+    harnesses["harnesses"]["claude"]["instructions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(".claude/CLAUDE-extra.md"));
+    fix.write("repo/harnesses.json", &harnesses.to_string());
+    applied(&loadout(&fix.repo(), &["apply"]));
+    let source = fs::read(fix.path("repo/vendor/instructions/AGENTS.md")).unwrap();
+    assert_eq!(
+        fs::read(fix.path("repo/.claude/CLAUDE.md")).unwrap(),
+        source
+    );
+    assert_eq!(
+        fs::read(fix.path("repo/.claude/CLAUDE-extra.md")).unwrap(),
+        source
+    );
+    let ledger: Value = serde_json::from_str(
+        &fs::read_to_string(fix.path("repo/.claude/.agents-managed.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(ledger["CLAUDE.md"].is_string());
+    assert!(ledger["CLAUDE-extra.md"].is_string());
+}
+
+#[test]
+fn harness_fanout_without_a_harness_map_is_a_machine_fatal() {
+    let fix = Fixture::new("missing-harnesses");
+    source_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    fs::remove_file(fix.path("repo/harnesses.json")).unwrap();
+    let out = loadout(&fix.repo(), &["apply"]);
+    let j = refused(&out);
+    assert!(msgs(&j)
+        .iter()
+        .any(|m| m == "harnesses.json not found; generate it with the harness-map skill"));
+
+    fix.write(
+        "repo/setup.json",
+        &json!({
+            "sources": {"v": {"path": "vendor", "select": ["skills"]}},
+            "fanout": [{"path": "literal", "commands": false}]
+        })
+        .to_string(),
+    );
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(is_link(&fix.path("repo/literal/alpha")));
+}
+
+#[test]
+fn a_foreign_file_in_a_rules_directory_is_never_touched() {
+    let fix = Fixture::new("rules-foreign");
+    copy_channel_tree(&fix);
+    fix.write("repo/.claude/rules/foreign.md", "mine\n");
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["rules"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert_eq!(
+        fs::read_to_string(fix.path("repo/.claude/rules/foreign.md")).unwrap(),
+        "mine\n"
+    );
+    assert!(fix.path("repo/.claude/rules/foo.md").is_file());
+}
+
+#[test]
+fn a_deselected_rule_is_retired_and_the_ledger_is_cleaned() {
+    let fix = Fixture::new("rules-retire");
+    copy_channel_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["rules"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(fix.path("repo/.claude/rules/foo.md").is_file());
+
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["skills"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(fix.gone("repo/.claude/rules/foo.md"));
+    assert!(fix.gone("repo/.claude/rules/.agents-managed.json"));
+}
+
+#[test]
+fn rules_drift_is_overwritten_on_the_next_apply() {
+    let fix = Fixture::new("rules-drift");
+    copy_channel_tree(&fix);
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["rules"]}},
+        "fanout": [{"target": "claude"}]
+    }));
+    applied(&loadout(&fix.repo(), &["apply"]));
+    fs::write(fix.path("repo/.claude/rules/foo.md"), "user edit\n").unwrap();
+    let j = applied(&loadout(&fix.repo(), &["apply"]));
+    assert_eq!(j["installed"], 1);
+    assert_eq!(
+        fs::read_to_string(fix.path("repo/.claude/rules/foo.md")).unwrap(),
+        "rule bytes\n"
     );
 }

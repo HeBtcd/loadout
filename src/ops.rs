@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::config::{self, Config};
 use crate::engine::{self, Plan};
@@ -55,13 +55,14 @@ pub fn load(
     let text = decl_text(repo, decl)?
         .ok_or_else(|| io::Error::other(format!("No setup.json in {}.", repo.display())))?;
     let config = Config::parse(&text, repo)?;
+    let harnesses = config::load_harnesses(repo, config.needs_harnesses());
     let fetch_diagnostics = engine::fetch(&config)?;
-    let (declared, _) = engine::observe_windows(&config, repo, &[]);
+    let (declared, _) = engine::observe_windows(&config, repo, &[], &harnesses);
     let state = load_state(repo)?;
-    let retired = retire(&declared, state.windows);
+    let retired = retire(&declared, &state);
     let mut plan = engine::decide(
         &config,
-        engine::observe(repo, &config, &retired, &state.roots)?,
+        engine::observe(repo, &config, &retired, &state.roots, &harnesses)?,
     );
     plan.diagnostics.splice(0..0, fetch_diagnostics);
     Ok((config, declared, plan, state.roots))
@@ -71,15 +72,10 @@ fn state_path(repo: &Path) -> PathBuf {
     repo.join(".agents-state.json")
 }
 
-pub(crate) struct StateWindow {
-    dir: PathBuf,
-    commands_dir: Option<PathBuf>,
-    copies: bool,
-}
-
 #[derive(Default)]
 pub(crate) struct State {
-    pub(crate) windows: Vec<StateWindow>,
+    pub(crate) links: Vec<PathBuf>,
+    pub(crate) copies: Vec<PathBuf>,
     pub(crate) roots: Vec<PathBuf>,
 }
 
@@ -92,83 +88,83 @@ pub(crate) fn load_state(repo: &Path) -> io::Result<State> {
     };
     let doc: Value = serde_json::from_str(&text)
         .map_err(|e| io::Error::other(format!("{} is not valid JSON: {e}", path.display())))?;
-    match &doc["version"] {
-        v if v.is_null() || *v == json!(1) => {}
+    let version = match &doc["version"] {
+        v if v.is_null() => 1,
+        v if *v == json!(1) => 1,
+        v if *v == json!(2) => 2,
         other => {
             return Err(io::Error::other(format!(
                 "{} holds an unsupported state version: {other}",
                 path.display()
             )))
         }
-    }
-    let windows = doc["windows"]
-        .as_object()
-        .ok_or_else(|| io::Error::other(format!("{} has no windows object", path.display())))?;
-    let mut state = Vec::new();
-    for (dir, value) in windows {
-        let dir = fs_ops::normalize(&PathBuf::from(dir));
+    };
+    let absolute = |text: &str, what: &str| -> io::Result<PathBuf> {
+        let dir = fs_ops::normalize(&PathBuf::from(text));
         if !dir.is_absolute() {
             return Err(io::Error::other(format!(
-                "{} holds a relative window dir: {}",
-                path.display(),
-                dir.display()
+                "{} holds a relative {what}: {text}",
+                path.display()
             )));
         }
-        let object = value.as_object().ok_or_else(|| {
-            io::Error::other(format!(
-                "{} holds a non-object window value for {}: {value}",
-                path.display(),
-                dir.display()
-            ))
-        })?;
-        let commands = match object.get("commands") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(text)) if !text.is_empty() => {
-                let dir = fs_ops::normalize(&PathBuf::from(text));
-                if !dir.is_absolute() {
+        Ok(dir)
+    };
+    let list = |key: &str| -> io::Result<Vec<PathBuf>> {
+        let mut out = Vec::new();
+        if let Some(items) = doc[key].as_array() {
+            for value in items {
+                let Some(text) = value.as_str() else {
                     return Err(io::Error::other(format!(
-                        "{} holds a relative commands dir: {text}",
+                        "{} holds a non-string {key}: {value}",
                         path.display()
                     )));
-                }
-                Some(dir)
+                };
+                out.push(absolute(text, key)?);
             }
-            Some(other) => {
-                return Err(io::Error::other(format!(
-                    "{} holds a non-string commands: {other}",
-                    path.display()
-                )))
-            }
-        };
-        state.push(StateWindow {
-            dir,
-            commands_dir: commands,
-            copies: object.get("copies") == Some(&Value::Bool(true)),
-        });
-    }
-    let mut roots = Vec::new();
-    if let Some(list) = doc["roots"].as_array() {
-        for value in list {
-            let Some(text) = value.as_str() else {
-                return Err(io::Error::other(format!(
-                    "{} holds a non-string root: {value}",
-                    path.display()
-                )));
-            };
-            let root = fs_ops::normalize(&PathBuf::from(text));
-            if !root.is_absolute() {
-                return Err(io::Error::other(format!(
-                    "{} holds a relative root: {text}",
-                    path.display()
-                )));
-            }
-            roots.push(root);
         }
+        Ok(out)
+    };
+    let mut state = State {
+        links: Vec::new(),
+        copies: Vec::new(),
+        roots: list("roots")?,
+    };
+    if version == 1 {
+        let windows = doc["windows"]
+            .as_object()
+            .ok_or_else(|| io::Error::other(format!("{} has no windows object", path.display())))?;
+        for (dir, value) in windows {
+            let dir = absolute(dir, "window dir")?;
+            let object = value.as_object().ok_or_else(|| {
+                io::Error::other(format!(
+                    "{} holds a non-object window value for {}: {value}",
+                    path.display(),
+                    dir.display()
+                ))
+            })?;
+            if object.get("copies") == Some(&Value::Bool(true)) {
+                state.copies.push(dir);
+            } else {
+                state.links.push(dir);
+            }
+            match object.get("commands") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(text)) if !text.is_empty() => {
+                    state.copies.push(absolute(text, "commands dir")?);
+                }
+                Some(other) => {
+                    return Err(io::Error::other(format!(
+                        "{} holds a non-string commands: {other}",
+                        path.display()
+                    )))
+                }
+            }
+        }
+    } else {
+        state.links = list("links")?;
+        state.copies = list("copies")?;
     }
-    Ok(State {
-        windows: state,
-        roots,
-    })
+    Ok(state)
 }
 
 pub(crate) fn save_state(
@@ -176,16 +172,29 @@ pub(crate) fn save_state(
     windows: &[engine::Window],
     roots: &[PathBuf],
 ) -> io::Result<()> {
-    let windows: Map<String, Value> = windows
-        .iter()
-        .map(|w| {
-            let mut object = Map::new();
-            object.insert("commands".to_owned(), json!(w.commands_dir));
-            if w.copies {
-                object.insert("copies".to_owned(), json!(true));
+    let mut links = Vec::new();
+    let mut copies = Vec::new();
+    for window in windows {
+        if let Some(dir) = &window.dir {
+            if window.copies {
+                copies.push(dir.clone());
+            } else {
+                links.push(dir.clone());
             }
-            (w.dir.to_string_lossy().into_owned(), Value::Object(object))
-        })
+        }
+        copies.extend(window.copy_dirs());
+    }
+    links.sort();
+    links.dedup();
+    copies.sort();
+    copies.dedup();
+    let links: Vec<Value> = links
+        .iter()
+        .map(|dir| Value::String(dir.to_string_lossy().into_owned()))
+        .collect();
+    let copies: Vec<Value> = copies
+        .iter()
+        .map(|dir| Value::String(dir.to_string_lossy().into_owned()))
         .collect();
     let roots: Vec<Value> = roots
         .iter()
@@ -193,40 +202,55 @@ pub(crate) fn save_state(
         .collect();
     fs_ops::write_text(
         &state_path(repo),
-        &serde_json::to_string(&json!({ "version": 1, "windows": windows, "roots": roots }))
-            .map_err(io::Error::other)?,
+        &serde_json::to_string(&json!({
+            "version": 2,
+            "links": links,
+            "copies": copies,
+            "roots": roots
+        }))
+        .map_err(io::Error::other)?,
     )
 }
 
-pub(crate) fn retire(declared: &[engine::Window], state: Vec<StateWindow>) -> Vec<config::Retired> {
-    let live = |dir: &PathBuf| {
-        declared.iter().any(|d| {
-            fs_ops::path_eq(&d.dir, dir)
-                || d.commands_dir
+pub(crate) fn retire(declared: &[engine::Window], state: &State) -> Vec<config::Retired> {
+    let live_link = |dir: &Path| {
+        declared.iter().any(|w| {
+            !w.copies
+                && w.dir
                     .as_ref()
-                    .is_some_and(|c| fs_ops::path_eq(c, dir))
+                    .is_some_and(|live| fs_ops::path_eq(live, dir))
         })
     };
-    let mut retired = Vec::new();
-    for w in state {
-        match declared.iter().find(|d| fs_ops::path_eq(&d.dir, &w.dir)) {
-            None if live(&w.dir) => {}
-            None => retired.push(config::Retired::Window {
-                dir: w.dir,
-                commands_dir: w.commands_dir.filter(|c| !live(c)),
-                copies: w.copies,
-            }),
-            Some(d) => {
-                let stale = w.commands_dir.filter(|old| {
-                    !live(old)
-                        && d.commands_dir
-                            .as_ref()
-                            .is_none_or(|now| !fs_ops::path_eq(now, old))
-                });
-                if let Some(dir) = stale {
-                    retired.push(config::Retired::CommandsDir { dir });
-                }
-            }
+    let live_copy = |dir: &Path| {
+        declared.iter().any(|w| {
+            w.copy_dirs_with_skills()
+                .iter()
+                .any(|live| fs_ops::path_eq(live, dir))
+        })
+    };
+    let mut retired: Vec<config::Retired> = Vec::new();
+    for dir in &state.links {
+        if !live_link(dir)
+            && !retired
+                .iter()
+                .any(|r| !r.copies && fs_ops::path_eq(&r.dir, dir))
+        {
+            retired.push(config::Retired {
+                dir: dir.clone(),
+                copies: false,
+            });
+        }
+    }
+    for dir in &state.copies {
+        if !live_copy(dir)
+            && !retired
+                .iter()
+                .any(|r| r.copies && fs_ops::path_eq(&r.dir, dir))
+        {
+            retired.push(config::Retired {
+                dir: dir.clone(),
+                copies: true,
+            });
         }
     }
     retired
