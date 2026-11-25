@@ -1,6 +1,12 @@
 {
   "version": 1,
   "harnesses": {
+    "antigravity": {
+      "skills": ".gemini/config/skills",
+      "project": {
+        "skills": ".agents/skills"
+      }
+    },
     "agents": {
       "skills": ".agents/skills",
       "commands": {
