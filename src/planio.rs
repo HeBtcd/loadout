@@ -40,6 +40,14 @@ pub fn catalog(repo: &Path, decl: Option<&Path>) -> io::Result<Doc> {
 }
 
 fn offerings(spec: &config::Source, scan: &engine::SourceScan) -> Value {
+    let channel_paths = |ch: engine::DirChannel| -> Vec<&String> {
+        scan.copy_channels
+            .get(&ch)
+            .into_iter()
+            .flatten()
+            .map(|(path, _)| path)
+            .collect()
+    };
     json!({
         "name": spec.name,
         "kind": match &spec.origin {
@@ -60,9 +68,9 @@ fn offerings(spec: &config::Source, scan: &engine::SourceScan) -> Value {
             "path": path,
             "name": config::skill_name(body, path).ok(),
             })).collect::<Vec<_>>(),
-        "commands": scan.commands.iter().map(|(path, _)| path).collect::<Vec<_>>(),
-        "rules": scan.rules.iter().map(|(path, _)| path).collect::<Vec<_>>(),
-        "agents": scan.agents.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+        "commands": channel_paths(engine::DirChannel::Commands),
+        "rules": channel_paths(engine::DirChannel::Rules),
+        "agents": channel_paths(engine::DirChannel::Agents),
         "instructions": scan.instructions.iter().map(|(path, _)| path).collect::<Vec<_>>(),
     })
 }
@@ -171,18 +179,27 @@ pub fn apply_plan(repo: &Path, path: &Path, dry: bool, decl: Option<&Path>) -> i
             plan,
         });
     }
-    let (expected, expect_diags) = engine::observe_windows(&config, repo, &[], &harnesses);
+    let (expected, mut expect_diags) =
+        engine::observe_declared_windows(&config, repo, &harnesses);
     let dirs_of = |ws: &[engine::Window]| {
         ws.iter()
             .map(|w| {
+                let channels: BTreeMap<engine::DirChannel, engine::ChannelTarget> = w
+                    .channels
+                    .iter()
+                    .map(|(ch, target)| {
+                        (
+                            *ch,
+                            engine::ChannelTarget {
+                                dir: fs_ops::normalize(&target.dir),
+                                ext: target.ext.clone(),
+                            },
+                        )
+                    })
+                    .collect();
                 (
                     w.dir.as_ref().map(|d| fs_ops::normalize(d)),
-                    w.commands_dir.as_ref().map(|d| fs_ops::normalize(d)),
-                    w.commands_ext.clone(),
-                    w.rules_dir.as_ref().map(|d| fs_ops::normalize(d)),
-                    w.rules_ext.clone(),
-                    w.agents_dir.as_ref().map(|d| fs_ops::normalize(d)),
-                    w.agents_ext.clone(),
+                    channels,
                     w.instructions
                         .iter()
                         .map(|d| fs_ops::normalize(d))
@@ -204,15 +221,13 @@ pub fn apply_plan(repo: &Path, path: &Path, dry: bool, decl: Option<&Path>) -> i
     }
     let state = load_state(repo)?;
     let retired = retire(&expected, &state);
-    let (all_windows, _) = engine::observe_windows(&config, repo, &retired, &harnesses);
+    let all_windows = engine::append_retired_windows(expected.clone(), &retired, &mut expect_diags);
     let mut allowed: BTreeMap<PathBuf, (engine::ReconcileKind, bool)> = BTreeMap::new();
     for w in &all_windows {
         let stale = !matches!(w.kind, engine::WindowKind::Declared { .. });
         if let Some(dir) = &w.dir {
             let skills_kind = match w.kind {
-                engine::WindowKind::RetiredCommands | engine::WindowKind::RetiredCopies => {
-                    engine::ReconcileKind::Copies
-                }
+                engine::WindowKind::RetiredCopies => engine::ReconcileKind::Copies,
                 _ => w.skills_kind(),
             };
             allowed
@@ -283,10 +298,12 @@ pub fn observe_json(repo: &Path, decl: Option<&Path>) -> io::Result<Doc> {
         .ok_or_else(|| io::Error::other(format!("No setup.json in {}.", repo.display())))?;
     let config = Config::parse(&text, repo)?;
     let harnesses = config::load_harnesses(repo, config.needs_harnesses());
-    let (declared, _) = engine::observe_windows(&config, repo, &[], &harnesses);
+    let (declared, mut declared_diags) =
+        engine::observe_declared_windows(&config, repo, &harnesses);
     let state = load_state(repo)?;
     let retired = retire(&declared, &state);
-    let observed = engine::observe(repo, &config, &retired, &state.roots, &harnesses)?;
+    let all_windows = engine::append_retired_windows(declared, &retired, &mut declared_diags);
+    let observed = engine::observe(repo, &config, all_windows, declared_diags, &state.roots)?;
     let diagnostics: Vec<&Diagnostic> = observed
         .scans
         .iter()

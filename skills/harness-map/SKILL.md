@@ -84,33 +84,33 @@ Version 1 of the table must preserve the historical loadout skills and commands 
   "grok": { "skills": ".grok/skills" },
   "junie": { "skills": ".agents/skills" },
   "kiro": { "skills": ".kiro/skills" },
-  "opencode": { "skills": ".opencode/skills", "commands": ".opencode/commands" },
+  "opencode": { "skills": ".config/opencode/skills", "commands": ".config/opencode/commands" },
   "warp": { "skills": ".agents/skills" },
   "windsurf": { "skills": ".windsurf/skills", "commands": ".windsurf/workflows" },
   "zed": { "skills": ".agents/skills" }
 }
 ```
 
-Use the evidence extraction for rules and instructions and for any harness added after the version 1 migration. Do not use the migration invariant to add a commands slot where the historical target had none.
+Use the evidence extraction for `rules`, `agents`, `instructions`, `detect`, and `project`, and for any harness added after the version 1 migration. Do not use the migration invariant to add a commands slot where the historical target had none.
 
 ## Normalization
 
-Emit one UTF-8 JSON document with two-space indentation and a trailing newline. The top level is `{"version": 1, "harnesses": {...}}`. Sort harness keys lexically. Inside each harness use the slot order `skills`, `commands`, `rules`, `instructions`; omit absent slots. Every path must be relative, normalized, and non-escaping: no absolute paths, no `.` or `..` components, no empty segments with meaning beyond ordinary separators. Every extension must begin with `.` and have at least one following character. Sort and deduplicate instruction lists. Do not put comments, evidence notes, or undocumented fields in the output.
+Emit one UTF-8 JSON document with two-space indentation and a trailing newline. The top level is `{"version": 1, "harnesses": {...}}`. Sort harness keys lexically. Inside each harness use the slot order `skills`, `commands`, `rules`, `agents`, `instructions`, `detect`, `project`; omit absent slots. Every path must be relative, normalized, and non-escaping: no absolute paths, no `.` or `..` components, no empty segments with meaning beyond ordinary separators. Every extension must begin with `.` and have at least one following character. Sort and deduplicate instruction lists. Do not put comments, evidence notes, or undocumented fields in the output.
 
 ## Procedure
 
 1. Start with the target list and the migration invariant.
 2. Fetch every evidence URL for a vendor before extracting that vendor's slots.
-3. For each vendor, identify the currently documented skills directory, commands directory and extension, rules directory and extension, and instruction file list.
-4. Reject commands channels whose content is not byte-compatible with markdown copies.
-5. Drop uncertain, legacy-only, compatibility-only, or non-dotdir instruction locations according to the extraction rules.
-6. Overlay the version 1 migration invariant for skills and commands on the existing target list.
+3. For each vendor, identify the currently documented `skills` directory, `commands`/`rules`/`agents` directory and extension, `instructions` file list, `detect` evidence (`paths`/`bins`), and `project` overrides.
+4. Reject `commands`, `rules`, or `agents` channels whose content is not byte-compatible with markdown copies.
+5. Drop uncertain, legacy-only, compatibility-only, or non-dotdir machine instruction locations according to the extraction rules.
+6. Overlay the version 1 migration invariant for `skills` and `commands` on the existing target list (keeping project `.opencode/...` layouts strictly under `project`).
 7. Normalize the result into the schema.
 8. Verify before use:
    - the JSON parses strictly as version 1;
    - every required target appears exactly once;
    - every path and extension satisfies the normalization rules;
-   - every skills and commands location matches the migration invariant for existing targets;
-   - every emitted rules or instructions slot can be traced to a fetched vendor evidence URL;
+   - every machine `skills` and `commands` location matches the migration invariant for existing targets;
+   - every emitted `rules`, `agents`, `instructions`, `detect`, or `project` slot can be traced to a fetched vendor evidence URL;
    - every omitted uncertain slot is intentional.
 9. Write the verified document as `harnesses.json`. Place it in the fanout repo for repo-local use or at `~/.agents/harnesses.json` for user-level use.
