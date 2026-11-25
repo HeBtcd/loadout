@@ -1494,7 +1494,7 @@ pub fn observe_windows(
     let mut diagnostics = Vec::new();
     let set = |names: &[String]| names.iter().cloned().collect::<BTreeSet<String>>();
     let mut out = Vec::new();
-    if config.fanout.is_empty() {
+    if config.fanout.is_empty() && config.discover == config::Discovery::Off {
         let dir = fs_ops::normalize(&repo.join(config::DEFAULT_WINDOW));
         out.push(Window {
             dir: Some(dir.clone()),
@@ -1511,7 +1511,76 @@ pub fn observe_windows(
         });
     }
     let mut harness_error_reported = false;
-    for entry in &config.fanout {
+    let mut discovered_fanout = Vec::new();
+    if config.discover != config::Discovery::Off {
+        let map = match harnesses {
+            config::Harnesses::Ready(map) => Some(map),
+            config::Harnesses::Error(msg) => {
+                diagnostics.push(Diagnostic::fatal(msg.clone()));
+                harness_error_reported = true;
+                None
+            }
+            config::Harnesses::Unused => {
+                diagnostics.push(Diagnostic::fatal(
+                    "harnesses.json not found; generate it with the harness-map skill",
+                ));
+                harness_error_reported = true;
+                None
+            }
+        };
+        if let Some(map) = map {
+            if let config::Discovery::Only(names) = &config.discover {
+                for name in names {
+                    if !map.contains_key(name) {
+                        diagnostics.push(Diagnostic::fatal(format!(
+                            "Unknown target: {name}. Known: {}",
+                            map.keys().cloned().collect::<Vec<_>>().join(", ")
+                        )));
+                    }
+                }
+            }
+            let home = config::home_dir();
+            let admitted = |id: &str| match &config.discover {
+                config::Discovery::All => true,
+                config::Discovery::Only(names) => names.iter().any(|n| n == id),
+                config::Discovery::Off => false,
+            };
+            let explicit: BTreeSet<&str> = config
+                .fanout
+                .iter()
+                .filter_map(|entry| match &entry.address {
+                    config::FanoutAddress::Target(id) => Some(id.as_str()),
+                    config::FanoutAddress::Path(_) => None,
+                })
+                .collect();
+            for (id, harness) in map {
+                if !admitted(id) || explicit.contains(id.as_str()) {
+                    continue;
+                }
+                let detected = harness
+                    .detect
+                    .paths
+                    .iter()
+                    .any(|rel| home.as_ref().is_some_and(|h| h.join(rel.path()).exists()))
+                    || harness
+                        .detect
+                        .bins
+                        .iter()
+                        .any(|bin| fs_ops::bin_on_path(bin));
+                if detected {
+                    discovered_fanout.push(config::Fanout {
+                        address: config::FanoutAddress::Target(id.clone()),
+                        only: Vec::new(),
+                        exclude: Vec::new(),
+                        commands: config::CommandsDir::Default,
+                        copies: false,
+                    });
+                }
+            }
+        }
+    }
+    let fanout_entries = config.fanout.iter().chain(discovered_fanout.iter());
+    for entry in fanout_entries {
         let only = set(&entry.only);
         let exclude = set(&entry.exclude);
         let window = match &entry.address {

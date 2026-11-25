@@ -26,6 +26,18 @@ fn home_for(repo: &Path) -> PathBuf {
 fn loadout_stdin(repo: &Path, args: &[&str], stdin: Option<&str>) -> Out {
     let mut cmd = Command::new(BIN);
     let no_home = home_for(repo);
+    if let Some(bin) = repo
+        .parent()
+        .map(|root| root.join("bin"))
+        .filter(|bin| bin.is_dir())
+    {
+        let mut path = std::ffi::OsString::from(&bin);
+        if let Some(existing) = std::env::var_os("PATH") {
+            path.push(if cfg!(windows) { ";" } else { ":" });
+            path.push(existing);
+        }
+        cmd.env("PATH", path);
+    }
     cmd.arg("--repo")
         .arg(repo)
         .args(args)
@@ -1255,5 +1267,187 @@ fn rules_drift_is_overwritten_on_the_next_apply() {
     assert_eq!(
         fs::read_to_string(fix.path("home/.claude/rules/foo.md")).unwrap(),
         "rule bytes\n"
+    );
+}
+
+fn acme_map() -> String {
+    json!({
+        "version": 1,
+        "harnesses": {
+            "acme": {
+                "skills": ".acme/skills",
+                "detect": {"bins": ["acme-cli"], "paths": [".acme-rc"]}
+            },
+            "zyx": {
+                "skills": ".zyx/skills",
+                "detect": {"bins": ["zyx-cli"]}
+            },
+            "mute": {
+                "skills": ".mute/skills"
+            }
+        }
+    })
+    .to_string()
+}
+
+fn acme_setup(fix: &Fixture, decl: Value) {
+    fix.setup(decl);
+    fix.write("repo/harnesses.json", &acme_map());
+}
+
+#[test]
+fn discovery_is_off_by_default() {
+    let fix = Fixture::new("discover-default-off");
+    source_tree(&fix);
+    fix.write("bin/acme-cli.exe", "");
+    acme_setup(
+        &fix,
+        json!({
+            "sources": {"v": {"path": "vendor", "select": ["*"]}}
+        }),
+    );
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(fix.gone("home/.acme"));
+}
+
+#[test]
+fn discovery_installs_into_detected_harnesses() {
+    let fix = Fixture::new("discover-install");
+    source_tree(&fix);
+    fix.write("bin/acme-cli.exe", "");
+    acme_setup(
+        &fix,
+        json!({
+            "sources": {"v": {"path": "vendor", "select": ["*"]}},
+            "discover": true
+        }),
+    );
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(is_link(&fix.path("home/.acme/skills/alpha")));
+    assert!(fix.gone("home/.zyx"));
+    assert!(fix.gone("home/.mute"));
+}
+
+#[test]
+fn discovery_without_evidence_detects_nothing() {
+    let fix = Fixture::new("discover-no-evidence");
+    source_tree(&fix);
+    acme_setup(
+        &fix,
+        json!({
+            "sources": {"v": {"path": "vendor", "select": ["*"]}},
+            "discover": true
+        }),
+    );
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(fix.gone("home/.acme"));
+    assert!(fix.gone("home/.zyx"));
+}
+
+#[test]
+fn discovery_whitelist_limits_what_is_detected() {
+    let fix = Fixture::new("discover-whitelist");
+    source_tree(&fix);
+    fix.write("bin/acme-cli.exe", "");
+    fix.write("bin/zyx-cli.exe", "");
+    acme_setup(
+        &fix,
+        json!({
+            "sources": {"v": {"path": "vendor", "select": ["*"]}},
+            "discover": ["zyx"]
+        }),
+    );
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(fix.gone("home/.acme"));
+    assert!(is_link(&fix.path("home/.zyx/skills/alpha")));
+}
+
+#[test]
+fn an_unknown_whitelist_name_is_fatal() {
+    let fix = Fixture::new("discover-unknown");
+    source_tree(&fix);
+    acme_setup(
+        &fix,
+        json!({
+            "sources": {"v": {"path": "vendor", "select": ["*"]}},
+            "discover": ["ghost"]
+        }),
+    );
+    let j = refused(&loadout(&fix.repo(), &["apply"]));
+    assert!(msgs(&j).iter().any(|m| m.contains("Unknown target")));
+}
+
+#[test]
+fn an_explicit_declaration_wins_over_discovery() {
+    let fix = Fixture::new("discover-explicit-wins");
+    source_tree(&fix);
+    fix.write("bin/acme-cli.exe", "");
+    acme_setup(
+        &fix,
+        json!({
+            "sources": {"v": {"path": "vendor", "select": ["*"]}},
+            "discover": true,
+            "fanout": [{"target": "acme", "copies": true, "commands": false}]
+        }),
+    );
+    applied(&loadout(&fix.repo(), &["apply"]));
+    let alpha = fix.path("home/.acme/skills/alpha");
+    assert!(
+        alpha.is_dir() && !is_link(&alpha),
+        "explicit copies mode must win"
+    );
+}
+
+#[test]
+fn path_evidence_detects_without_a_binary() {
+    let fix = Fixture::new("discover-path-evidence");
+    source_tree(&fix);
+    fix.write(
+        "home/.acme-rc",
+        "cfg
+",
+    );
+    acme_setup(
+        &fix,
+        json!({
+            "sources": {"v": {"path": "vendor", "select": ["*"]}},
+            "discover": true
+        }),
+    );
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(is_link(&fix.path("home/.acme/skills/alpha")));
+}
+
+#[test]
+fn uninstalling_a_harness_retires_what_was_installed() {
+    let fix = Fixture::new("discover-retire");
+    source_tree(&fix);
+    let bin = fix.write("bin/acme-cli.exe", "");
+    acme_setup(
+        &fix,
+        json!({
+            "sources": {"v": {"path": "vendor", "select": ["*"]}},
+            "discover": true
+        }),
+    );
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(is_link(&fix.path("home/.acme/skills/alpha")));
+
+    fs::remove_file(&bin).unwrap();
+    fix.write(
+        "home/.acme/skills/mine/SKILL.md",
+        "keep
+",
+    );
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert!(
+        fix.gone("home/.acme/skills/alpha"),
+        "managed entries retire with the harness"
+    );
+    assert!(fix.gone("home/.acme/skills/beta"));
+    assert_eq!(
+        fs::read_to_string(fix.path("home/.acme/skills/mine/SKILL.md")).unwrap(),
+        "keep
+"
     );
 }
