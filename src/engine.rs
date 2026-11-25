@@ -128,10 +128,16 @@ pub enum ReconcileKind {
     Copies,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Reconcile {
     pub dir: PathBuf,
     pub kind: ReconcileKind,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub overwrite_drift: bool,
     #[serde(default)]
     pub wanted: BTreeMap<String, Wanted>,
     #[serde(default)]
@@ -239,11 +245,27 @@ pub struct SourceScan {
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) skills: Vec<(String, String)>,
     pub(crate) commands: Vec<(String, u64)>,
+    pub(crate) rules: Vec<(String, u64)>,
+    pub(crate) instructions: Vec<(String, u64)>,
     pub(crate) skill_hashes: BTreeMap<String, u64>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CopyChannel {
+    Commands,
+    Rules,
+    Instructions,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Scope {
+    channel: CopyChannel,
+    prefix: String,
+}
+
 pub(crate) enum Scopes {
     All,
-    Only(BTreeSet<String>),
+    Only(BTreeSet<Scope>),
 }
 
 pub(crate) struct Selection {
@@ -286,22 +308,59 @@ pub(crate) fn resolve_select(
             selection.skill_dirs.insert(path.to_owned());
             continue;
         }
+        let special = match path {
+            "commands" => Some((CopyChannel::Commands, "commands/")),
+            "rules" => Some((CopyChannel::Rules, "rules/")),
+            "instructions" => Some((CopyChannel::Instructions, "instructions/")),
+            _ => None,
+        };
+        if let Some((channel, prefix)) = special {
+            let found = tree
+                .iter()
+                .any(|entry| entry.starts_with(prefix) && copy_scope(channel, entry) == Some(""));
+            if found {
+                if let Scopes::Only(scopes) = &mut selection.scopes {
+                    scopes.insert(Scope {
+                        channel,
+                        prefix: String::new(),
+                    });
+                }
+            } else {
+                selection.unmatched.push(sel.raw());
+            }
+            continue;
+        }
         let (scope, prefix) = match path {
             "." => (String::new(), String::new()),
-            "commands" => (String::new(), "commands/".to_owned()),
             _ => (path.to_owned(), format!("{path}/")),
         };
         if prefix.is_empty() || tree.iter().any(|entry| entry.starts_with(&prefix)) {
             let found = skill_dirs_under(&prefix);
-            let carries_commands = tree
-                .iter()
-                .any(|entry| command_scope(entry) == Some(scope.as_str()));
-            if found.is_empty() && !carries_commands {
+            let carries_copies = [
+                CopyChannel::Commands,
+                CopyChannel::Rules,
+                CopyChannel::Instructions,
+            ]
+            .iter()
+            .any(|channel| {
+                tree.iter()
+                    .any(|entry| copy_scope(*channel, entry) == Some(scope.as_str()))
+            });
+            if found.is_empty() && !carries_copies {
                 selection.unmatched.push(sel.raw());
             } else {
                 selection.skill_dirs.extend(found);
                 if let Scopes::Only(scopes) = &mut selection.scopes {
-                    scopes.insert(scope);
+                    for channel in [
+                        CopyChannel::Commands,
+                        CopyChannel::Rules,
+                        CopyChannel::Instructions,
+                    ] {
+                        scopes.insert(Scope {
+                            channel,
+                            prefix: scope.clone(),
+                        });
+                    }
                 }
             }
         } else {
@@ -320,6 +379,44 @@ pub(crate) fn command_scope(path: &str) -> Option<&str> {
         None => path.starts_with("commands/").then_some(""),
     }
 }
+
+pub(crate) fn rules_scope(path: &str) -> Option<&str> {
+    if !path.ends_with(".md") {
+        return None;
+    }
+    match path.find("/rules/") {
+        Some(i) => Some(&path[..i]),
+        None => path.starts_with("rules/").then_some(""),
+    }
+}
+
+pub(crate) fn instructions_scope(path: &str) -> Option<&str> {
+    if path == "instructions/AGENTS.md" {
+        return Some("");
+    }
+    const FILE: &str = "/instructions/AGENTS.md";
+    path.find(FILE)
+        .filter(|i| i + FILE.len() == path.len())
+        .map(|i| &path[..i])
+}
+
+pub(crate) fn instructions_location(path: &str) -> Option<(&str, bool)> {
+    if let Some(scope) = instructions_scope(path) {
+        return Some((scope, true));
+    }
+    if path.starts_with("instructions/") {
+        return Some(("", false));
+    }
+    path.find("/instructions/").map(|i| (&path[..i], false))
+}
+
+pub(crate) fn copy_scope(channel: CopyChannel, path: &str) -> Option<&str> {
+    match channel {
+        CopyChannel::Commands => command_scope(path),
+        CopyChannel::Rules => rules_scope(path),
+        CopyChannel::Instructions => instructions_scope(path),
+    }
+}
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowKind {
@@ -329,13 +426,22 @@ pub enum WindowKind {
     },
     Retired,
     RetiredCommands,
+    RetiredCopies,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Window {
-    pub dir: PathBuf,
+    pub dir: Option<PathBuf>,
     #[serde(default)]
     pub commands_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub commands_ext: Option<config::Ext>,
+    #[serde(default)]
+    pub rules_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub rules_ext: Option<config::Ext>,
+    #[serde(default)]
+    pub instructions: Vec<PathBuf>,
     pub kind: WindowKind,
     #[serde(default)]
     pub copies: bool,
@@ -352,12 +458,50 @@ impl Window {
 
     fn admits(&self, name: &str) -> bool {
         match &self.kind {
-            WindowKind::Retired | WindowKind::RetiredCommands => false,
+            WindowKind::Retired | WindowKind::RetiredCommands | WindowKind::RetiredCopies => false,
             WindowKind::Declared { only, exclude } => {
                 (only.is_empty() || config::name_matches(only, name))
                     && !config::name_matches(exclude, name)
             }
         }
+    }
+
+    pub fn copy_dirs(&self) -> Vec<PathBuf> {
+        let mut out = BTreeSet::new();
+        if let Some(dir) = &self.commands_dir {
+            out.insert(dir.clone());
+        }
+        if let Some(dir) = &self.rules_dir {
+            out.insert(dir.clone());
+        }
+        for file in &self.instructions {
+            if let Some(parent) = file.parent() {
+                out.insert(parent.to_path_buf());
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    pub fn copy_dirs_with_skills(&self) -> Vec<PathBuf> {
+        let mut out: BTreeSet<PathBuf> = self.copy_dirs().into_iter().collect();
+        if self.copies {
+            if let Some(dir) = &self.dir {
+                out.insert(dir.clone());
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    fn anchor(&self) -> Option<PathBuf> {
+        self.dir
+            .clone()
+            .or_else(|| self.commands_dir.clone())
+            .or_else(|| self.rules_dir.clone())
+            .or_else(|| {
+                self.instructions
+                    .first()
+                    .and_then(|path| path.parent().map(Path::to_path_buf))
+            })
     }
 }
 
@@ -377,42 +521,142 @@ pub struct Observations {
     pub dirs: BTreeMap<PathBuf, Observed>,
     pub diagnostics: Vec<Diagnostic>,
 }
-struct CommandSpec {
+struct CopySpec {
     path: PathBuf,
     hash: u64,
     source: String,
 }
 
+fn copy_leaf(path: &str) -> String {
+    path.rsplit('/')
+        .next()
+        .expect("rsplit always yields an item")
+        .to_owned()
+}
+
+fn collect_copies(
+    paths: Vec<(String, u64)>,
+    root: &Path,
+    source: &str,
+    disabled: &[String],
+    noun: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> BTreeMap<String, CopySpec> {
+    let mut out = BTreeMap::new();
+    for (path, hash) in paths {
+        let name = copy_leaf(&path);
+        if name.starts_with('.') || config::name_matches(disabled, &name) {
+            continue;
+        }
+        if out.contains_key(&name) {
+            diagnostics.push(Diagnostic::fatal(format!(
+                "Selected {noun} have the same entry name: {name}"
+            )));
+            continue;
+        }
+        out.insert(
+            name,
+            CopySpec {
+                path: fs_ops::normalize(&root.join(&path)),
+                hash,
+                source: source.to_owned(),
+            },
+        );
+    }
+    out
+}
+
+fn copy_target_name(name: &str, ext: &config::Ext) -> String {
+    let stem = name.strip_suffix(".md").unwrap_or(name);
+    format!("{stem}{}", ext.as_str())
+}
+
+fn copy_wanted(
+    copies: &BTreeMap<String, CopySpec>,
+    window: &Window,
+    ext: &config::Ext,
+    hash_unrenamed: bool,
+) -> BTreeMap<String, Wanted> {
+    copies
+        .iter()
+        .filter(|(name, _)| window.admits(name))
+        .map(|(name, copy)| {
+            let target = copy_target_name(name, ext);
+            let hash = (hash_unrenamed || target != *name).then_some(copy.hash);
+            (
+                target,
+                Wanted {
+                    target: copy.path.clone(),
+                    source: copy.source.clone(),
+                    hash,
+                },
+            )
+        })
+        .collect()
+}
+
+struct Job {
+    dir: PathBuf,
+    want: BTreeMap<String, Wanted>,
+    kind: ReconcileKind,
+    noun: &'static str,
+    overwrite_drift: bool,
+}
+
 pub fn decide(config: &Config, observed: Observations) -> Plan {
     let mut diagnostics = Vec::new();
     let mut wanted: BTreeMap<String, Wanted> = BTreeMap::new();
-    let mut commands: BTreeMap<String, CommandSpec> = BTreeMap::new();
+    let mut commands: BTreeMap<String, CopySpec> = BTreeMap::new();
+    let mut rules: BTreeMap<String, CopySpec> = BTreeMap::new();
+    let mut instruction: Option<CopySpec> = None;
     let mut disabled_found = BTreeSet::new();
     for (spec, scan) in config.sources.iter().zip(observed.scans) {
         diagnostics.extend(scan.diagnostics);
-        for (path, hash) in scan.commands {
-            let name = path
-                .rsplit('/')
-                .next()
-                .expect("rsplit always yields an item")
-                .to_owned();
-            if name.starts_with('.') || config::name_matches(&config.disabled, &name) {
-                continue;
-            }
-            if commands.contains_key(&name) {
+        for (name, copy) in collect_copies(
+            scan.commands,
+            &spec.path,
+            &spec.name,
+            &config.disabled,
+            "commands",
+            &mut diagnostics,
+        ) {
+            if let std::collections::btree_map::Entry::Vacant(entry) = commands.entry(name.clone())
+            {
+                entry.insert(copy);
+            } else {
                 diagnostics.push(Diagnostic::fatal(format!(
                     "Selected commands have the same entry name: {name}"
                 )));
+            }
+        }
+        for (name, copy) in collect_copies(
+            scan.rules,
+            &spec.path,
+            &spec.name,
+            &config.disabled,
+            "rules",
+            &mut diagnostics,
+        ) {
+            if let std::collections::btree_map::Entry::Vacant(entry) = rules.entry(name.clone()) {
+                entry.insert(copy);
+            } else {
+                diagnostics.push(Diagnostic::fatal(format!(
+                    "Selected rules have the same entry name: {name}"
+                )));
+            }
+        }
+        for (path, hash) in scan.instructions {
+            if instruction.is_some() {
+                diagnostics.push(Diagnostic::fatal(
+                    "Selected instructions have the same entry name: AGENTS.md",
+                ));
                 continue;
             }
-            commands.insert(
-                name,
-                CommandSpec {
-                    path: fs_ops::normalize(&spec.path.join(&path)),
-                    hash,
-                    source: spec.name.clone(),
-                },
-            );
+            instruction = Some(CopySpec {
+                path: fs_ops::normalize(&spec.path.join(&path)),
+                hash,
+                source: spec.name.clone(),
+            });
         }
         let rows = scan.skills.iter().map(|(p, b)| (p, b, &spec.path));
         for (path, body, root) in rows {
@@ -448,6 +692,7 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
         wanted
             .keys()
             .chain(commands.keys())
+            .chain(rules.keys())
             .any(|k| config::name_matches([name], k))
     };
     for window in &observed.windows {
@@ -459,9 +704,13 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
             .map(String::as_str)
             .collect();
         if !unknown.is_empty() {
+            let place = window
+                .anchor()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "fanout".to_owned());
             diagnostics.push(Diagnostic::warn(format!(
                 "Filter names no installed Skill or command in {}: {}",
-                window.dir.display(),
+                place,
                 unknown.join(", ")
             )));
         }
@@ -490,35 +739,135 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
                 )
             })
             .collect();
-        let files: BTreeMap<String, Wanted> = commands
-            .iter()
-            .filter(|(name, _)| window.admits(name))
-            .map(|(name, cmd)| {
-                (
-                    name.clone(),
-                    Wanted {
-                        target: cmd.path.clone(),
-                        source: cmd.source.clone(),
-                        hash: None,
-                    },
-                )
-            })
-            .collect();
+        let place = window
+            .anchor()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "fanout".to_owned());
         let mut jobs = Vec::new();
-        if window.kind == WindowKind::RetiredCommands {
-            jobs.push((window.dir.clone(), files, ReconcileKind::Copies, "command"));
-        } else {
-            jobs.push((window.dir.clone(), links, window.skills_kind(), "Skill"));
-            match &window.commands_dir {
-                Some(cdir) => jobs.push((cdir.clone(), files, ReconcileKind::Copies, "command")),
-                None if !files.is_empty() => diagnostics.push(Diagnostic::warn(format!(
-                    "Selected commands have no commands directory in {}",
-                    window.dir.display()
-                ))),
-                None => {}
+        match &window.kind {
+            WindowKind::RetiredCommands | WindowKind::RetiredCopies => {
+                if let Some(dir) = &window.dir {
+                    jobs.push(Job {
+                        dir: dir.clone(),
+                        want: BTreeMap::new(),
+                        kind: ReconcileKind::Copies,
+                        noun: "copy",
+                        overwrite_drift: false,
+                    });
+                }
+            }
+            WindowKind::Retired => {
+                if let Some(dir) = &window.dir {
+                    jobs.push(Job {
+                        dir: dir.clone(),
+                        want: BTreeMap::new(),
+                        kind: if window.copies {
+                            ReconcileKind::Copies
+                        } else {
+                            ReconcileKind::Links
+                        },
+                        noun: "Skill",
+                        overwrite_drift: false,
+                    });
+                }
+            }
+            WindowKind::Declared { .. } => {
+                if let Some(dir) = &window.dir {
+                    jobs.push(Job {
+                        dir: dir.clone(),
+                        want: links,
+                        kind: if window.copies {
+                            ReconcileKind::Copies
+                        } else {
+                            ReconcileKind::Links
+                        },
+                        noun: "Skill",
+                        overwrite_drift: false,
+                    });
+                } else if !links.is_empty() {
+                    diagnostics.push(Diagnostic::warn(format!(
+                        "Selected Skills have no skills directory in {place}"
+                    )));
+                }
+                let command_ext = window
+                    .commands_ext
+                    .clone()
+                    .unwrap_or_else(config::Ext::markdown);
+                let files = copy_wanted(&commands, window, &command_ext, false);
+                match &window.commands_dir {
+                    Some(dir) => jobs.push(Job {
+                        dir: dir.clone(),
+                        want: files,
+                        kind: ReconcileKind::Copies,
+                        noun: "command",
+                        overwrite_drift: false,
+                    }),
+                    None if !files.is_empty() => diagnostics.push(Diagnostic::warn(format!(
+                        "Selected commands have no commands directory in {place}"
+                    ))),
+                    None => {}
+                }
+                let rule_ext = window
+                    .rules_ext
+                    .clone()
+                    .unwrap_or_else(config::Ext::markdown);
+                let rule_files = copy_wanted(&rules, window, &rule_ext, true);
+                match &window.rules_dir {
+                    Some(dir) => jobs.push(Job {
+                        dir: dir.clone(),
+                        want: rule_files,
+                        kind: ReconcileKind::Copies,
+                        noun: "rule",
+                        overwrite_drift: true,
+                    }),
+                    None if !rule_files.is_empty() => diagnostics.push(Diagnostic::warn(format!(
+                        "Selected rules have no rules directory in {place}"
+                    ))),
+                    None => {}
+                }
+                if let Some(copy) = &instruction {
+                    if window.instructions.is_empty() {
+                        diagnostics.push(Diagnostic::warn(format!(
+                            "Selected instructions have no instructions path in {place}"
+                        )));
+                    } else {
+                        let mut grouped: BTreeMap<PathBuf, BTreeMap<String, Wanted>> =
+                            BTreeMap::new();
+                        for target in &window.instructions {
+                            let Some(leaf) = target.file_name().and_then(|n| n.to_str()) else {
+                                continue;
+                            };
+                            let Some(parent) = target.parent() else {
+                                continue;
+                            };
+                            grouped.entry(parent.to_path_buf()).or_default().insert(
+                                leaf.to_owned(),
+                                Wanted {
+                                    target: copy.path.clone(),
+                                    source: copy.source.clone(),
+                                    hash: Some(copy.hash),
+                                },
+                            );
+                        }
+                        for (dir, want) in grouped {
+                            jobs.push(Job {
+                                dir,
+                                want,
+                                kind: ReconcileKind::Copies,
+                                noun: "instructions file",
+                                overwrite_drift: true,
+                            });
+                        }
+                    }
+                }
             }
         }
-        for (dir, want, kind, noun) in jobs {
+        for job in jobs {
+            let dir = job.dir;
+            let want = job.want;
+            let kind = job.kind;
+            let noun = job.noun;
+            let overwrite_drift = job.overwrite_drift;
             let seen = observed
                 .dirs
                 .get(&dir)
@@ -535,6 +884,9 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
             }
             let owned = |name: &str, entry: &Entry| match entry {
                 Entry::Link(target) => owns(target),
+                Entry::File(_) | Entry::Dir(_) if overwrite_drift => {
+                    seen.managed.contains_key(name)
+                }
                 Entry::File(hash) | Entry::Dir(hash) => seen.managed.get(name) == Some(hash),
                 Entry::Other => false,
             };
@@ -547,7 +899,8 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
                 }
                 Entry::File(hash) => {
                     kind == ReconcileKind::Copies
-                        && commands.get(name).is_some_and(|c| c.hash == *hash)
+                        && (want.get(name).is_some_and(|w| w.hash == Some(*hash))
+                            || commands.get(name).is_some_and(|c| c.hash == *hash))
                 }
                 Entry::Dir(hash) => {
                     kind == ReconcileKind::Copies
@@ -576,6 +929,7 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
             reconciles.push(Reconcile {
                 dir,
                 kind,
+                overwrite_drift,
                 wanted: want,
                 entries: seen.entries.clone(),
                 foreign,
@@ -809,6 +1163,8 @@ pub(crate) fn validate(plan: &Plan, facts: &PlanFacts) -> Result<(), String> {
                     Entry::Link(target) => into_roots(target),
                     Entry::File(hash) | Entry::Dir(hash) => {
                         rfacts.ledger.get(change.name()) == Some(hash)
+                            || (reconcile.overwrite_drift
+                                && rfacts.ledger.contains_key(change.name()))
                     }
                     Entry::Other => false,
                 };
@@ -887,6 +1243,8 @@ pub(crate) fn scan_source(spec: &config::Source) -> io::Result<SourceScan> {
             diagnostics,
             skills: Vec::new(),
             commands: Vec::new(),
+            rules: Vec::new(),
+            instructions: Vec::new(),
             skill_hashes: BTreeMap::new(),
         });
     }
@@ -922,20 +1280,38 @@ pub(crate) fn scan_source(spec: &config::Source) -> io::Result<SourceScan> {
             spec.name
         )));
     }
-    let command_paths: Vec<&String> = tree
+    let selected = |channel: CopyChannel, scope: &str| match &selection.scopes {
+        Scopes::All => true,
+        Scopes::Only(scopes) => scopes.contains(&Scope {
+            channel,
+            prefix: scope.to_owned(),
+        }),
+    };
+    let copy_paths = |channel: CopyChannel| {
+        tree.iter()
+            .filter(|path| copy_scope(channel, path).is_some_and(|scope| selected(channel, scope)))
+            .collect::<Vec<&String>>()
+    };
+    for path in &tree {
+        if let Some((scope, false)) = instructions_location(path) {
+            if selected(CopyChannel::Instructions, scope) {
+                diagnostics.push(Diagnostic::warn(format!(
+                    "ignoring non-AGENTS.md instructions file: {}",
+                    copy_leaf(path)
+                )));
+            }
+        }
+    }
+    let command_paths = copy_paths(CopyChannel::Commands);
+    let rule_paths = copy_paths(CopyChannel::Rules);
+    let instruction_paths = copy_paths(CopyChannel::Instructions);
+    let copy_dirs: BTreeSet<PathBuf> = command_paths
         .iter()
-        .filter(|path| {
-            command_scope(path).is_some_and(|scope| match &selection.scopes {
-                Scopes::All => true,
-                Scopes::Only(scopes) => scopes.contains(scope),
-            })
-        })
-        .collect();
-    let command_dirs: BTreeSet<PathBuf> = command_paths
-        .iter()
+        .chain(&rule_paths)
+        .chain(&instruction_paths)
         .filter_map(|path| Path::new(path).parent().map(|dir| spec.path.join(dir)))
         .collect();
-    for dir in command_dirs {
+    for dir in copy_dirs {
         for link in fs_ops::escaping_links(&spec.path, &dir)? {
             diagnostics.push(Diagnostic::fatal(format!(
                 "Symlink leaves the source: {} at {}",
@@ -944,13 +1320,18 @@ pub(crate) fn scan_source(spec: &config::Source) -> io::Result<SourceScan> {
             )));
         }
     }
-    let commands = command_paths
-        .into_iter()
-        .map(|path| {
-            let bytes = fs::read(spec.path.join(path))?;
-            Ok((path.clone(), content_hash(&bytes)))
-        })
-        .collect::<io::Result<Vec<(String, u64)>>>()?;
+    let read_hashes = |paths: Vec<&String>| {
+        paths
+            .into_iter()
+            .map(|path| {
+                let bytes = fs::read(spec.path.join(path))?;
+                Ok((path.clone(), content_hash(&bytes)))
+            })
+            .collect::<io::Result<Vec<(String, u64)>>>()
+    };
+    let commands = read_hashes(command_paths)?;
+    let rules = read_hashes(rule_paths)?;
+    let instructions = read_hashes(instruction_paths)?;
     let main_dirs: Vec<String> = selection.skill_dirs.into_iter().collect();
     for (dir, root) in main_dirs.iter().map(|d| (d, spec.path.as_path())) {
         for link in fs_ops::escaping_links(root, &root.join(dir))? {
@@ -1006,6 +1387,8 @@ pub(crate) fn scan_source(spec: &config::Source) -> io::Result<SourceScan> {
         diagnostics,
         skills,
         commands,
+        rules,
+        instructions,
         skill_hashes,
     })
 }
@@ -1126,14 +1509,20 @@ pub fn observe_windows(
     config: &Config,
     repo: &Path,
     retired: &[config::Retired],
+    harnesses: &config::Harnesses,
 ) -> (Vec<Window>, Vec<Diagnostic>) {
     let mut diagnostics = Vec::new();
     let set = |names: &[String]| names.iter().cloned().collect::<BTreeSet<String>>();
     let mut out = Vec::new();
     if config.fanout.is_empty() {
+        let dir = fs_ops::normalize(&repo.join(config::DEFAULT_WINDOW));
         out.push(Window {
-            dir: fs_ops::normalize(&repo.join(config::DEFAULT_WINDOW)),
-            commands_dir: Some(commands_dir(&repo.join(config::DEFAULT_WINDOW))),
+            dir: Some(dir.clone()),
+            commands_dir: Some(commands_dir(&dir)),
+            commands_ext: Some(config::Ext::markdown()),
+            rules_dir: None,
+            rules_ext: None,
+            instructions: Vec::new(),
             kind: WindowKind::Declared {
                 only: BTreeSet::new(),
                 exclude: BTreeSet::new(),
@@ -1141,79 +1530,185 @@ pub fn observe_windows(
             copies: false,
         });
     }
-    let mut declared = Vec::new();
+    let mut harness_error_reported = false;
     for entry in &config.fanout {
-        match expand(&entry.path, repo) {
-            Ok(path) => {
-                let path = fs_ops::normalize(&path);
-                if [".sources", ".generated"].iter().any(|zone| {
-                    let zone = repo.join(zone);
-                    fs_ops::path_eq(&path, &zone) || fs_ops::starts_with_dir(&path, &zone)
-                }) {
+        let only = set(&entry.only);
+        let exclude = set(&entry.exclude);
+        let window = match &entry.address {
+            config::FanoutAddress::Path(raw) => match expand(raw, repo) {
+                Ok(path) => {
+                    let dir = fs_ops::normalize(&path);
+                    let name = match &entry.commands {
+                        config::CommandsDir::Default => Some("commands"),
+                        config::CommandsDir::Name(name) => Some(name.as_str()),
+                        config::CommandsDir::Off => None,
+                    };
+                    let commands_dir =
+                        name.map(|name| fs_ops::normalize(&named_commands_dir(&dir, name)));
+                    Some(Window {
+                        dir: Some(dir),
+                        commands_dir,
+                        commands_ext: name.map(|_| config::Ext::markdown()),
+                        rules_dir: None,
+                        rules_ext: None,
+                        instructions: Vec::new(),
+                        kind: WindowKind::Declared {
+                            only: only.clone(),
+                            exclude: exclude.clone(),
+                        },
+                        copies: entry.copies,
+                    })
+                }
+                Err(e) => {
+                    diagnostics.push(Diagnostic::fatal(e.to_string()));
+                    None
+                }
+            },
+            config::FanoutAddress::Target(id) => {
+                let map = match harnesses {
+                    config::Harnesses::Ready(map) => Some(map),
+                    config::Harnesses::Error(msg) => {
+                        if !harness_error_reported {
+                            diagnostics.push(Diagnostic::fatal(msg.clone()));
+                            harness_error_reported = true;
+                        }
+                        None
+                    }
+                    config::Harnesses::Unused => {
+                        if !harness_error_reported {
+                            diagnostics.push(Diagnostic::fatal(
+                                "harnesses.json not found; generate it with the harness-map skill",
+                            ));
+                            harness_error_reported = true;
+                        }
+                        None
+                    }
+                };
+                let Some(map) = map else {
+                    continue;
+                };
+                let Some(harness) = map.get(id) else {
                     diagnostics.push(Diagnostic::fatal(format!(
-                        "Fanout directory is inside a managed area: {}",
-                        path.display()
+                        "Unknown target: {id}. Known: {}",
+                        map.keys().cloned().collect::<Vec<_>>().join(", ")
                     )));
                     continue;
-                }
-                let commands = match &entry.commands {
-                    config::CommandsDir::Name(name) => {
-                        Some(fs_ops::normalize(&named_commands_dir(&path, name)))
-                    }
-                    config::CommandsDir::Off => None,
                 };
-                declared.push((
-                    path,
-                    set(&entry.only),
-                    set(&entry.exclude),
-                    commands,
-                    entry.copies,
-                ))
+                let join = |rel: &config::RelPath| fs_ops::normalize(&repo.join(rel.path()));
+                let skills = harness.skills.as_ref().map(join);
+                let commands = match &entry.commands {
+                    config::CommandsDir::Default => harness
+                        .commands
+                        .clone()
+                        .map(|layout| (join(&layout.dir), layout.ext)),
+                    config::CommandsDir::Off => None,
+                    config::CommandsDir::Name(name) => skills.as_ref().map(|dir| {
+                        let ext = harness
+                            .commands
+                            .as_ref()
+                            .map(|layout| layout.ext.clone())
+                            .unwrap_or_else(config::Ext::markdown);
+                        (fs_ops::normalize(&named_commands_dir(dir, name)), ext)
+                    }),
+                };
+                let rules = harness
+                    .rules
+                    .clone()
+                    .map(|layout| (join(&layout.dir), layout.ext));
+                let instructions = harness.instructions.iter().map(join).collect();
+                Some(Window {
+                    dir: skills,
+                    commands_dir: commands.as_ref().map(|(dir, _)| dir.clone()),
+                    commands_ext: commands.as_ref().map(|(_, ext)| ext.clone()),
+                    rules_dir: rules.as_ref().map(|(dir, _)| dir.clone()),
+                    rules_ext: rules.as_ref().map(|(_, ext)| ext.clone()),
+                    instructions,
+                    kind: WindowKind::Declared {
+                        only: only.clone(),
+                        exclude: exclude.clone(),
+                    },
+                    copies: entry.copies,
+                })
             }
-            Err(e) => diagnostics.push(Diagnostic::fatal(e.to_string())),
-        }
-    }
-    for (dir, only, exclude, commands_dir, copies) in declared {
-        if out.iter().any(|w| {
-            fs_ops::path_eq(&w.dir, &dir)
-                || w.commands_dir
-                    .as_ref()
-                    .is_some_and(|c| fs_ops::path_eq(c, &dir))
-        }) {
-            diagnostics.push(Diagnostic::fatal(format!(
-                "Two declarations target the same directory: {}",
-                dir.display()
-            )));
+        };
+        let Some(window) = window else {
             continue;
+        };
+        let mut bad = false;
+        let mut channel_dirs = Vec::new();
+        if let Some(dir) = &window.dir {
+            channel_dirs.push((dir.clone(), "window"));
         }
-        if dir.is_file() || fs_ops::is_reparse(&dir) {
-            diagnostics.push(Diagnostic::fatal(format!(
-                "Declared window is not a real directory: {}",
-                dir.display()
-            )));
-            continue;
+        for dir in window.copy_dirs() {
+            channel_dirs.push((dir, "copy"));
         }
-        if let Some(cdir) = &commands_dir {
-            if cdir.is_file() || fs_ops::is_reparse(cdir) {
+        for (dir, _) in &channel_dirs {
+            if [".sources", ".generated"].iter().any(|zone| {
+                let zone = repo.join(zone);
+                fs_ops::path_eq(dir, &zone) || fs_ops::starts_with_dir(dir, &zone)
+            }) {
                 diagnostics.push(Diagnostic::fatal(format!(
-                    "Declared commands directory is not a real directory: {}",
-                    cdir.display()
+                    "Fanout directory is inside a managed area: {}",
+                    dir.display()
+                )));
+                bad = true;
+            }
+            if dir.is_file() || fs_ops::is_reparse(dir) {
+                diagnostics.push(Diagnostic::fatal(format!(
+                    "Declared window is not a real directory: {}",
+                    dir.display()
+                )));
+                bad = true;
+            }
+        }
+        if bad {
+            continue;
+        }
+        if let Some(dir) = &window.dir {
+            let overlaps = out.iter().any(|w| {
+                w.dir
+                    .as_ref()
+                    .is_some_and(|other| fs_ops::path_eq(other, dir))
+                    || w.copy_dirs()
+                        .iter()
+                        .any(|other| fs_ops::path_eq(other, dir))
+            });
+            if overlaps {
+                diagnostics.push(Diagnostic::fatal(format!(
+                    "Two declarations target the same directory: {}",
+                    dir.display()
                 )));
                 continue;
             }
-            let bad = fs_ops::path_eq(cdir, &dir)
-                || fs_ops::starts_with_dir(cdir, &dir)
-                || fs_ops::starts_with_dir(&dir, cdir)
+        }
+        for dir in window.copy_dirs() {
+            let overlaps = out.iter().any(|w| {
+                w.dir
+                    .as_ref()
+                    .is_some_and(|other| fs_ops::path_eq(other, &dir))
+                    || w.copy_dirs()
+                        .iter()
+                        .any(|other| fs_ops::path_eq(other, &dir))
+            });
+            if overlaps {
+                diagnostics.push(Diagnostic::fatal(format!(
+                    "Two declarations target the same directory: {}",
+                    dir.display()
+                )));
+                bad = true;
+            }
+        }
+        if bad {
+            continue;
+        }
+        if let (Some(dir), Some(cdir)) = (&window.dir, &window.commands_dir) {
+            let overlap = fs_ops::path_eq(cdir, dir)
+                || fs_ops::starts_with_dir(cdir, dir)
+                || fs_ops::starts_with_dir(dir, cdir)
                 || dir
                     .parent()
-                    .is_some_and(|p| !fs_ops::starts_with_dir(cdir, p))
-                || out.iter().any(|w| {
-                    fs_ops::path_eq(&w.dir, cdir)
-                        || w.commands_dir
-                            .as_ref()
-                            .is_some_and(|c| fs_ops::path_eq(c, cdir))
-                });
-            if bad {
+                    .is_some_and(|p| !fs_ops::starts_with_dir(cdir, p));
+            if overlap {
                 diagnostics.push(Diagnostic::fatal(format!(
                     "Commands directory overlaps a declared window: {}",
                     cdir.display()
@@ -1221,29 +1716,78 @@ pub fn observe_windows(
                 continue;
             }
         }
-        if dir.parent().is_some_and(|p| !p.exists()) {
-            diagnostics.push(Diagnostic::warn(format!(
-                "Creating a directory whose parent does not exist (harness may not be installed): {}",
-                dir.display()
-            )));
+        if let (Some(dir), Some(rdir)) = (&window.dir, &window.rules_dir) {
+            if fs_ops::path_eq(rdir, dir)
+                || fs_ops::starts_with_dir(rdir, dir)
+                || fs_ops::starts_with_dir(dir, rdir)
+            {
+                diagnostics.push(Diagnostic::fatal(format!(
+                    "Rules directory overlaps a declared window: {}",
+                    rdir.display()
+                )));
+                continue;
+            }
         }
-        out.push(Window {
-            dir,
-            commands_dir,
-            kind: WindowKind::Declared { only, exclude },
-            copies,
-        });
+        let mut copy_channel_dirs: Vec<(&Path, &str)> = Vec::new();
+        if let Some(dir) = &window.commands_dir {
+            copy_channel_dirs.push((dir, "commands"));
+        }
+        if let Some(dir) = &window.rules_dir {
+            copy_channel_dirs.push((dir, "rules"));
+        }
+        for file in &window.instructions {
+            if let Some(parent) = file.parent() {
+                copy_channel_dirs.push((parent, "instructions"));
+            }
+        }
+        for (index, (dir, channel)) in copy_channel_dirs.iter().enumerate() {
+            if copy_channel_dirs[..index]
+                .iter()
+                .any(|(other, other_channel)| {
+                    fs_ops::path_eq(other, dir)
+                        && (*other_channel != "instructions" || *channel != "instructions")
+                })
+            {
+                diagnostics.push(Diagnostic::fatal(format!(
+                    "Copy directories overlap a declared window: {}",
+                    dir.display()
+                )));
+                bad = true;
+            }
+            if let Some(skills) = &window.dir {
+                if fs_ops::path_eq(skills, dir) {
+                    diagnostics.push(Diagnostic::fatal(format!(
+                        "Copy directory overlaps a declared window: {}",
+                        dir.display()
+                    )));
+                    bad = true;
+                }
+            }
+        }
+        if bad {
+            continue;
+        }
+        if let Some(dir) = window.anchor() {
+            if dir.parent().is_some_and(|p| !p.exists()) {
+                diagnostics.push(Diagnostic::warn(format!(
+                    "Creating a directory whose parent does not exist (harness may not be installed): {}",
+                    dir.display()
+                )));
+            }
+        }
+        out.push(window);
     }
-    for w in retired {
-        let (dir, commands_dir, kind, copies) = match w {
-            config::Retired::Window {
-                dir,
-                commands_dir,
-                copies,
-            } => (dir, commands_dir.clone(), WindowKind::Retired, *copies),
-            config::Retired::CommandsDir { dir } => (dir, None, WindowKind::RetiredCommands, true),
-        };
-        if out.iter().any(|w| fs_ops::path_eq(&w.dir, dir)) {
+    for retired in retired {
+        let dir = &retired.dir;
+        let overlaps = out.iter().any(|w| {
+            w.dir
+                .as_ref()
+                .is_some_and(|other| fs_ops::path_eq(other, dir))
+                || w.copy_dirs()
+                    .iter()
+                    .any(|other| fs_ops::path_eq(other, dir))
+        });
+        if overlaps {
             continue;
         }
         if fs_ops::is_reparse(dir) || dir.is_file() {
@@ -1256,41 +1800,49 @@ pub fn observe_windows(
         if !dir.exists() {
             continue;
         }
-        if let Some(cdir) = &commands_dir {
-            if fs_ops::is_reparse(cdir) || cdir.is_file() {
-                diagnostics.push(Diagnostic::fatal(format!(
-                    "Retired commands directory is not a real directory: {}",
-                    cdir.display()
-                )));
-                continue;
-            }
-        }
         out.push(Window {
-            dir: dir.clone(),
-            commands_dir,
-            kind,
-            copies,
+            dir: Some(dir.clone()),
+            commands_dir: None,
+            commands_ext: None,
+            rules_dir: None,
+            rules_ext: None,
+            instructions: Vec::new(),
+            kind: if retired.copies {
+                WindowKind::RetiredCopies
+            } else {
+                WindowKind::Retired
+            },
+            copies: retired.copies,
         });
     }
     (out, diagnostics)
 }
+
 pub fn observe(
     repo: &Path,
     config: &Config,
     retired: &[config::Retired],
     prior_roots: &[PathBuf],
+    harnesses: &config::Harnesses,
 ) -> io::Result<Observations> {
     let scans = observe_sources(config)?;
-    let (windows, diagnostics) = observe_windows(config, repo, retired);
+    let (windows, diagnostics) = observe_windows(config, repo, retired, harnesses);
     let mut dirs = BTreeMap::new();
     for window in &windows {
-        let dir_kind = match window.kind {
-            WindowKind::RetiredCommands => ReconcileKind::Copies,
-            _ => window.skills_kind(),
-        };
-        dirs.insert(window.dir.clone(), read_dir(&window.dir, dir_kind)?);
-        if let Some(declared) = &window.commands_dir {
-            dirs.insert(declared.clone(), read_dir(declared, ReconcileKind::Copies)?);
+        if let Some(dir) = &window.dir {
+            let dir_kind = match window.kind {
+                WindowKind::RetiredCommands | WindowKind::RetiredCopies => ReconcileKind::Copies,
+                _ => window.skills_kind(),
+            };
+            dirs.insert(dir.clone(), read_dir(dir, dir_kind)?);
+        }
+        if !matches!(
+            window.kind,
+            WindowKind::Retired | WindowKind::RetiredCommands | WindowKind::RetiredCopies
+        ) {
+            for dir in window.copy_dirs() {
+                dirs.insert(dir.clone(), read_dir(&dir, ReconcileKind::Copies)?);
+            }
         }
     }
     Ok(Observations {
@@ -1303,6 +1855,7 @@ pub fn observe(
         diagnostics,
     })
 }
+
 fn init_partial_clone(path: &Path, url: &str) -> io::Result<()> {
     if fs_ops::is_reparse(path) {
         return Err(io::Error::other(format!(
@@ -1524,25 +2077,26 @@ pub fn apply(checked: CheckedPlan<'_>) -> io::Result<()> {
                 Change::Remove { name } => (name, None),
             };
             let path = reconcile.dir.join(name);
-            let satisfied = match to {
-                Some(target) if reconcile.kind == ReconcileKind::Copies => {
-                    if fs_ops::is_reparse(&path) {
-                        false
-                    } else if target.is_dir() {
-                        fs_ops::tree_hash(&path)
-                            .ok()
-                            .zip(fs_ops::tree_hash(target).ok())
-                            .is_some_and(|(have, want)| have == want)
-                    } else {
-                        fs::read(&path).ok().zip(fs::read(target).ok()).is_some_and(
-                            |(have, want)| content_hash(&have) == content_hash(&want),
-                        )
+            let satisfied =
+                match to {
+                    Some(target) if reconcile.kind == ReconcileKind::Copies => {
+                        if fs_ops::is_reparse(&path) {
+                            false
+                        } else if target.is_dir() {
+                            fs_ops::tree_hash(&path)
+                                .ok()
+                                .zip(fs_ops::tree_hash(target).ok())
+                                .is_some_and(|(have, want)| have == want)
+                        } else {
+                            fs::read(&path).ok().zip(fs::read(target).ok()).is_some_and(
+                                |(have, want)| content_hash(&have) == content_hash(&want),
+                            )
+                        }
                     }
-                }
-                Some(target) => fs_ops::link_target(&path)
-                    .is_some_and(|found| fs_ops::path_eq(&found, target)),
-                None => false,
-            };
+                    Some(target) => fs_ops::link_target(&path)
+                        .is_some_and(|found| fs_ops::path_eq(&found, target)),
+                    None => false,
+                };
             if !satisfied {
                 if fs::symlink_metadata(&path).is_ok() {
                     fs_ops::remove_tree(&path)?;

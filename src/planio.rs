@@ -61,6 +61,8 @@ fn offerings(spec: &config::Source, scan: &engine::SourceScan) -> Value {
             "name": config::skill_name(body, path).ok(),
             })).collect::<Vec<_>>(),
         "commands": scan.commands.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+        "rules": scan.rules.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+        "instructions": scan.instructions.iter().map(|(path, _)| path).collect::<Vec<_>>(),
     })
 }
 
@@ -134,15 +136,21 @@ pub fn apply_plan(repo: &Path, path: &Path, dry: bool, decl: Option<&Path>) -> i
             repo.display()
         )));
     }
-    let plan: Plan = serde_json::from_value(field("plan")?)
+    let mut plan: Plan = serde_json::from_value(field("plan")?)
         .map_err(|e| io::Error::other(format!("plan does not decode: {e}")))?;
     let windows: Vec<engine::Window> = serde_json::from_value(field("windows")?)
         .map_err(|e| io::Error::other(format!("windows do not decode: {e}")))?;
     for w in &windows {
-        if !w.dir.is_absolute() || w.commands_dir.as_ref().is_some_and(|d| !d.is_absolute()) {
+        let mut paths = Vec::new();
+        if let Some(dir) = &w.dir {
+            paths.push(dir.clone());
+        }
+        paths.extend(w.copy_dirs());
+        paths.extend(w.instructions.iter().cloned());
+        if let Some(bad) = paths.iter().find(|path| !path.is_absolute()) {
             return Err(io::Error::other(format!(
                 "Plan document holds a relative window dir: {}",
-                w.dir.display()
+                bad.display()
             )));
         }
         if !matches!(w.kind, engine::WindowKind::Declared { .. }) {
@@ -154,13 +162,28 @@ pub fn apply_plan(repo: &Path, path: &Path, dry: bool, decl: Option<&Path>) -> i
     let text = decl_text(repo, decl)?
         .ok_or_else(|| io::Error::other(format!("No setup.json in {}.", repo.display())))?;
     let config = Config::parse(&text, repo)?;
-    let (expected, expect_diags) = engine::observe_windows(&config, repo, &[]);
+    let harnesses = config::load_harnesses(repo, config.needs_harnesses());
+    if let config::Harnesses::Error(msg) = &harnesses {
+        plan.diagnostics.push(Diagnostic::fatal(msg.clone()));
+        return Ok(Report {
+            outcome: Outcome::Refused,
+            plan,
+        });
+    }
+    let (expected, expect_diags) = engine::observe_windows(&config, repo, &[], &harnesses);
     let dirs_of = |ws: &[engine::Window]| {
         ws.iter()
             .map(|w| {
                 (
-                    fs_ops::normalize(&w.dir),
+                    w.dir.as_ref().map(|d| fs_ops::normalize(d)),
                     w.commands_dir.as_ref().map(|d| fs_ops::normalize(d)),
+                    w.commands_ext.clone(),
+                    w.rules_dir.as_ref().map(|d| fs_ops::normalize(d)),
+                    w.rules_ext.clone(),
+                    w.instructions
+                        .iter()
+                        .map(|d| fs_ops::normalize(d))
+                        .collect::<Vec<_>>(),
                     w.kind.clone(),
                     w.copies,
                 )
@@ -177,22 +200,26 @@ pub fn apply_plan(repo: &Path, path: &Path, dry: bool, decl: Option<&Path>) -> i
         )));
     }
     let state = load_state(repo)?;
-    let retired = retire(&expected, state.windows);
-    let (all_windows, _) = engine::observe_windows(&config, repo, &retired);
+    let retired = retire(&expected, &state);
+    let (all_windows, _) = engine::observe_windows(&config, repo, &retired, &harnesses);
     let mut allowed: BTreeMap<PathBuf, (engine::ReconcileKind, bool)> = BTreeMap::new();
     for w in &all_windows {
         let stale = !matches!(w.kind, engine::WindowKind::Declared { .. });
-        if w.kind == engine::WindowKind::RetiredCommands {
+        if let Some(dir) = &w.dir {
+            let skills_kind = match w.kind {
+                engine::WindowKind::RetiredCommands | engine::WindowKind::RetiredCopies => {
+                    engine::ReconcileKind::Copies
+                }
+                _ => w.skills_kind(),
+            };
             allowed
-                .entry(fs_ops::normalize(&w.dir))
-                .or_insert((engine::ReconcileKind::Copies, stale));
-        } else {
-            allowed
-                .entry(fs_ops::normalize(&w.dir))
-                .or_insert((w.skills_kind(), stale));
-            if let Some(c) = &w.commands_dir {
+                .entry(fs_ops::normalize(dir))
+                .or_insert((skills_kind, stale));
+        }
+        if !stale {
+            for dir in w.copy_dirs() {
                 allowed
-                    .entry(fs_ops::normalize(c))
+                    .entry(fs_ops::normalize(&dir))
                     .or_insert((engine::ReconcileKind::Copies, stale));
             }
         }
@@ -252,10 +279,11 @@ pub fn observe_json(repo: &Path, decl: Option<&Path>) -> io::Result<Doc> {
     let text = decl_text(repo, decl)?
         .ok_or_else(|| io::Error::other(format!("No setup.json in {}.", repo.display())))?;
     let config = Config::parse(&text, repo)?;
-    let (declared, _) = engine::observe_windows(&config, repo, &[]);
+    let harnesses = config::load_harnesses(repo, config.needs_harnesses());
+    let (declared, _) = engine::observe_windows(&config, repo, &[], &harnesses);
     let state = load_state(repo)?;
-    let retired = retire(&declared, state.windows);
-    let observed = engine::observe(repo, &config, &retired, &state.roots)?;
+    let retired = retire(&declared, &state);
+    let observed = engine::observe(repo, &config, &retired, &state.roots, &harnesses)?;
     let diagnostics: Vec<&Diagnostic> = observed
         .scans
         .iter()

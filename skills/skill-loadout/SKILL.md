@@ -5,7 +5,7 @@ description: "Drive the skill-loadout synchronizer: declare sources and windows 
 
 # Skill Loadout
 
-skill-loadout installs skills and commands from declared sources into harness window directories (the folders agent tools load skills from). One binary, algebraic subcommands, and every command prints one JSON document to stdout. Exit codes: 0 success, 1 failure (fatal diagnostics, refusal, error), 2 bad arguments. There is no --help and no --json.
+skill-loadout installs skills, commands, rules, and instructions from declared sources into harness window directories (the folders agent tools load skills from). One binary, algebraic subcommands, and every command prints one JSON document to stdout. Exit codes: 0 success, 1 failure (fatal diagnostics, refusal, error), 2 bad arguments. There is no --help and no --json.
 
 ## Declare
 
@@ -30,15 +30,15 @@ skill-loadout installs skills and commands from declared sources into harness wi
 ```
 
 - A source sets exactly one of `url` with a full 40-hex `revision` (fetched to `.sources/<owner>/<repo>`) or a local `path` relative to the repo.
-- `select` is `"*"` for everything, or paths: a skill directory holding `SKILL.md`, or a subtree taking every skill and `commands/*.md` under it. An unmatched select is fatal; so is a skill or command name collision across sources. Skill names come from `name:` in frontmatter (lowercase letters, digits, dashes).
-- `disabled` drops entries by name.
-- A fanout entry is a path string, `{"path": ...}`, or `{"target": id}`; `{repo}` and `~` expand inside paths. Options: `only`/`exclude` filter names, `commands` overrides the commands directory name or `false` disables it, `copies: true` copies skill trees instead of linking (commands are always copied). Known targets: agents, claude, codex, cursor, windsurf, opencode, kiro, grok, github, copilot, devin, amp, cline, gemini, goose, junie, warp, zed. No fanout installs everything into `.agents/skills` with a sibling `.agents/commands`.
+- `select` is `"*"` for everything, or paths: a skill directory holding `SKILL.md`, or a subtree taking every skill, `commands/*.md`, `rules/*.md`, and `instructions/AGENTS.md` under it. The channel scopes `commands`, `rules`, and `instructions` select those root channel directories. An unmatched select is fatal; so is a skill, command, rule, or instructions collision across sources. Skill names come from `name:` in frontmatter (lowercase letters, digits, dashes).
+- `disabled` drops skills, commands, and rules by name.
+- A fanout entry is a path string, `{"path": ...}`, or `{"target": id}`; `{repo}` and `~` expand inside paths. Options: `only`/`exclude` filter names, `commands` overrides the commands directory name or `false` disables it, `copies: true` copies skill trees instead of linking (commands, rules, and instructions are always copied). Harness targets are data-driven: `<repo>/harnesses.json` wins, then `~/.agents/harnesses.json`; if neither exists, harness fanout is fatal while literal paths still work. The harness map supplies skills, commands, rules, and instructions locations plus target extensions. Unsupported channels warn and are skipped. No fanout installs skills into `.agents/skills` and commands into a sibling `.agents/commands`.
 
 ## Subcommands
 
 - `apply [--dry-run]` fetches, plans, applies; prints `{"outcome": "applied"|"planned"|"refused", "changes", "diagnostics", "installed"}`. `--dry-run` stops at planned.
 - `fetch` clones and pins the git sources; prints `{"diagnostics"}`.
-- `catalog` reports what each source offers, ignoring declared select: `{version, sources: [{name, kind, url, revision, path, manifests, skills, commands}], diagnostics}`.
+- `catalog` reports what each source offers, ignoring declared select: `{version, sources: [{name, kind, url, revision, path, manifests, skills, commands, rules, instructions}], diagnostics}`.
 - `plan` prints a plan document `{version, repo, windows, plan}`: wanted entries plus per-directory install/replace/remove changes.
 - `apply-plan <file> [--dry-run]` revalidates a plan document against the declaration and the live filesystem, then writes (`-` reads stdin, `--dry-run` validates only).
 - `observe` prints current window contents: `{version, windows, dirs, diagnostics}`.
@@ -61,4 +61,4 @@ Feed `plan` output to `apply-plan` unchanged: apply refuses a document whose rep
 
 ## Ownership
 
-An entry is owned when it links into a managed root (`.sources`, `.generated`, source paths, roots from earlier runs) or when its hash is recorded in that directory's `.agents-managed.json` copy ledger. Foreign entries are never touched; a foreign entry sitting where a declared name belongs is a fatal diagnostic to resolve by hand. A window dropped from the declaration is remembered in `.agents-state.json` and reconciled by removal only, so retired windows clean up on the next apply.
+An entry is owned when it links into a managed root (`.sources`, `.generated`, source paths, roots from earlier runs) or when its hash is recorded in its receiving directory's `.agents-managed.json` copy ledger. Commands, rules, and instructions each use the ledger in the directory receiving the copy; ledger keys are target filenames after harness extension rename. Foreign entries are never touched; a foreign entry sitting where a declared name belongs is a fatal diagnostic to resolve by hand. A window dropped from the declaration is remembered in `.agents-state.json` and reconciled by removal only, so retired windows clean up on the next apply.
