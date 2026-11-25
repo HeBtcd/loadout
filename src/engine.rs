@@ -128,16 +128,10 @@ pub enum ReconcileKind {
     Copies,
 }
 
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 #[derive(Serialize, Deserialize)]
 pub struct Reconcile {
     pub dir: PathBuf,
     pub kind: ReconcileKind,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub overwrite_drift: bool,
     #[serde(default)]
     pub wanted: BTreeMap<String, Wanted>,
     #[serde(default)]
@@ -600,7 +594,6 @@ struct Job {
     want: BTreeMap<String, Wanted>,
     kind: ReconcileKind,
     noun: &'static str,
-    overwrite_drift: bool,
 }
 
 pub fn decide(config: &Config, observed: Observations) -> Plan {
@@ -752,7 +745,6 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
                         want: BTreeMap::new(),
                         kind: ReconcileKind::Copies,
                         noun: "copy",
-                        overwrite_drift: false,
                     });
                 }
             }
@@ -767,7 +759,6 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
                             ReconcileKind::Links
                         },
                         noun: "Skill",
-                        overwrite_drift: false,
                     });
                 }
             }
@@ -782,7 +773,6 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
                             ReconcileKind::Links
                         },
                         noun: "Skill",
-                        overwrite_drift: false,
                     });
                 } else if !links.is_empty() {
                     diagnostics.push(Diagnostic::warn(format!(
@@ -800,7 +790,6 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
                         want: files,
                         kind: ReconcileKind::Copies,
                         noun: "command",
-                        overwrite_drift: false,
                     }),
                     None if !files.is_empty() => diagnostics.push(Diagnostic::warn(format!(
                         "Selected commands have no commands directory in {place}"
@@ -818,7 +807,6 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
                         want: rule_files,
                         kind: ReconcileKind::Copies,
                         noun: "rule",
-                        overwrite_drift: true,
                     }),
                     None if !rule_files.is_empty() => diagnostics.push(Diagnostic::warn(format!(
                         "Selected rules have no rules directory in {place}"
@@ -855,7 +843,6 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
                                 want,
                                 kind: ReconcileKind::Copies,
                                 noun: "instructions file",
-                                overwrite_drift: true,
                             });
                         }
                     }
@@ -867,7 +854,6 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
             let want = job.want;
             let kind = job.kind;
             let noun = job.noun;
-            let overwrite_drift = job.overwrite_drift;
             let seen = observed
                 .dirs
                 .get(&dir)
@@ -883,12 +869,8 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
                 continue;
             }
             let owned = |name: &str, entry: &Entry| match entry {
-                Entry::Link(target) => owns(target),
-                Entry::File(_) | Entry::Dir(_) if overwrite_drift => {
-                    seen.managed.contains_key(name)
-                }
-                Entry::File(hash) | Entry::Dir(hash) => seen.managed.get(name) == Some(hash),
-                Entry::Other => false,
+                Entry::Link(target) => owns(target) || seen.managed.contains_key(name),
+                Entry::File(_) | Entry::Dir(_) | Entry::Other => seen.managed.contains_key(name),
             };
             let satisfied = |name: &str, entry: &Entry| match entry {
                 Entry::Link(target) => {
@@ -929,7 +911,6 @@ pub fn decide(config: &Config, observed: Observations) -> Plan {
             reconciles.push(Reconcile {
                 dir,
                 kind,
-                overwrite_drift,
                 wanted: want,
                 entries: seen.entries.clone(),
                 foreign,
@@ -1160,13 +1141,12 @@ pub(crate) fn validate(plan: &Plan, facts: &PlanFacts) -> Result<(), String> {
         for (change, cfacts) in reconcile.changes.iter().zip(&rfacts.changes) {
             if let Some(entry) = &cfacts.entry {
                 let owned = match entry {
-                    Entry::Link(target) => into_roots(target),
-                    Entry::File(hash) | Entry::Dir(hash) => {
-                        rfacts.ledger.get(change.name()) == Some(hash)
-                            || (reconcile.overwrite_drift
-                                && rfacts.ledger.contains_key(change.name()))
+                    Entry::Link(target) => {
+                        into_roots(target) || rfacts.ledger.contains_key(change.name())
                     }
-                    Entry::Other => false,
+                    Entry::File(_) | Entry::Dir(_) | Entry::Other => {
+                        rfacts.ledger.contains_key(change.name())
+                    }
                 };
                 if !owned {
                     return Err(format!(
