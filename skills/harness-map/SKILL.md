@@ -1,6 +1,6 @@
 ---
 name: harness-map
-description: "Regenerate the skill-loadout harnesses.json table from vendor documentation with deterministic extraction, normalization, and verification steps. Use when harness layouts change or a new coding agent harness must be mapped."
+description: "Regenerate the loadout harnesses.json table from vendor documentation with deterministic extraction, normalization, and verification steps. Use when harness layouts change or a new coding agent harness must be mapped."
 ---
 
 # Harness Map
@@ -11,7 +11,7 @@ This skill is the program that produces `harnesses.json`; the JSON file is the o
 
 Produce exactly these target keys: `agents`, `amp`, `cline`, `claude`, `codex`, `copilot`, `cursor`, `devin`, `gemini`, `github`, `goose`, `grok`, `junie`, `kiro`, `opencode`, `warp`, `windsurf`, `zed`.
 
-`agents` and `github` are compatibility targets needed by skill-loadout. The other keys name vendor harnesses. If a vendor disappears or a new vendor must be added, change the engine contract deliberately rather than silently changing this list.
+`agents` and `github` are compatibility targets needed by loadout. The other keys name vendor harnesses. If a vendor disappears or a new vendor must be added, change the engine contract deliberately rather than silently changing this list.
 
 ## Evidence inputs
 
@@ -49,7 +49,7 @@ Use these official documentation locations as the evidence base. Fetch the curre
 
 ## Migration invariant
 
-Version 1 of the table must preserve the historical skill-loadout skills and commands windows for existing targets even when newer research would prefer another location. These entries are compatibility pins, not extraction mistakes:
+Version 1 of the table must preserve the historical loadout skills and commands windows for existing targets even when newer research would prefer another location. These entries are compatibility pins, not extraction mistakes:
 
 ```json
 {

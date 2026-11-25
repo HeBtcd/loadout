@@ -1,10 +1,10 @@
 [package]
-name = "skill-loadout"
+name = "loadout"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
-repository = "https://github.com/HeBtcd/skill-loadout"
+repository = "https://github.com/HeBtcd/loadout"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
