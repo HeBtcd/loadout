@@ -1557,23 +1557,18 @@ pub fn observe_declared_windows(
     env: &config::HostEnv,
 ) -> (Vec<Window>, Vec<Diagnostic>) {
     let mut diagnostics = Vec::new();
-    let set = |names: &[String]| names.iter().cloned().collect::<BTreeSet<String>>();
-    let mut out: Vec<Window> = Vec::new();
-    let mut harness_error_reported = false;
     let mut discovered_fanout = Vec::new();
     if config.discover != config::Discovery::Off {
         let map = match harnesses {
             config::Harnesses::Ready(map) => Some(map),
             config::Harnesses::Error(msg) => {
                 diagnostics.push(Diagnostic::fatal(msg.clone()));
-                harness_error_reported = true;
                 None
             }
             config::Harnesses::Unused => {
                 diagnostics.push(Diagnostic::fatal(
                     "harnesses.json not found; generate it with the harness-map skill",
                 ));
-                harness_error_reported = true;
                 None
             }
         };
@@ -1630,7 +1625,156 @@ pub fn observe_declared_windows(
             }
         }
     }
-    let fanout_entries = config.fanout.iter().chain(discovered_fanout.iter());
+    let fanout_entries: Vec<&config::Fanout> =
+        config.fanout.iter().chain(discovered_fanout.iter()).collect();
+    let (out, resolve_diags) = resolve_fanout_entries(&fanout_entries, repo, harnesses, env);
+    for d in resolve_diags {
+        if !diagnostics.iter().any(|prev| prev.msg == d.msg) {
+            diagnostics.push(d);
+        }
+    }
+    (out, diagnostics)
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn window_key(
+    w: &Window,
+) -> (
+    Option<PathBuf>,
+    BTreeMap<DirChannel, ChannelTarget>,
+    Vec<PathBuf>,
+    WindowKind,
+    bool,
+) {
+    let channels: BTreeMap<DirChannel, ChannelTarget> = w
+        .channels
+        .iter()
+        .map(|(ch, target)| {
+            (
+                *ch,
+                ChannelTarget {
+                    dir: fs_ops::normalize(&target.dir),
+                    ext: target.ext.clone(),
+                },
+            )
+        })
+        .collect();
+    (
+        w.dir.as_ref().map(|d| fs_ops::normalize(d)),
+        channels,
+        w.instructions
+            .iter()
+            .map(|d| fs_ops::normalize(d))
+            .collect(),
+        w.kind.clone(),
+        w.copies,
+    )
+}
+
+/// Validate `apply-plan` windows strictly against the declaration without touching
+/// live host discovery (`PATH` / `~/.claude.json`), keeping plan replay decoupled from host churn.
+pub fn validate_plan_windows(
+    config: &Config,
+    repo: &Path,
+    harnesses: &config::Harnesses,
+    env: &config::HostEnv,
+    plan_windows: &[Window],
+) -> Result<(), String> {
+    let explicit_entries: Vec<&config::Fanout> = config.fanout.iter().collect();
+    let (explicit, explicit_diags) =
+        resolve_fanout_entries(&explicit_entries, repo, harnesses, env);
+    let explicit_keys: BTreeSet<_> = explicit.iter().map(window_key).collect();
+    let plan_keys: BTreeSet<_> = plan_windows.iter().map(window_key).collect();
+
+    if config.discover == config::Discovery::Off {
+        if plan_keys != explicit_keys {
+            let why = explicit_diags
+                .iter()
+                .map(|d| format!("; {}", d.msg))
+                .collect::<String>();
+            return Err(format!(
+                "Plan document's windows do not match the declaration{why}"
+            ));
+        }
+        return Ok(());
+    }
+
+    let map = match harnesses {
+        config::Harnesses::Ready(map) => map,
+        config::Harnesses::Error(msg) => {
+            return Err(format!(
+                "Plan document's windows do not match the declaration; {msg}"
+            ))
+        }
+        config::Harnesses::Unused => {
+            return Err(
+                "Plan document's windows do not match the declaration; harnesses.json not found; generate it with the harness-map skill".to_owned()
+            )
+        }
+    };
+    if let config::Discovery::Only(names) = &config.discover {
+        for name in names {
+            if !map.contains_key(name) {
+                return Err(format!(
+                    "Plan document's windows do not match the declaration; Unknown target: {name}"
+                ));
+            }
+        }
+    }
+    if plan_keys.len() != plan_windows.len() || !explicit_keys.is_subset(&plan_keys) {
+        return Err("Plan document's windows do not match the declaration".to_owned());
+    }
+    let explicit_ids: BTreeSet<&str> = config
+        .fanout
+        .iter()
+        .filter_map(|entry| match &entry.address {
+            config::FanoutAddress::Target { id, .. } => Some(id.as_str()),
+            config::FanoutAddress::Path(_) => None,
+        })
+        .collect();
+    let mut candidate_keys = BTreeSet::new();
+    for id in map.keys() {
+        let admitted = match &config.discover {
+            config::Discovery::All => true,
+            config::Discovery::Only(names) => names.iter().any(|n| n == id),
+            config::Discovery::Off => false,
+        };
+        if !admitted || explicit_ids.contains(id.as_str()) {
+            continue;
+        }
+        let fanout = config::Fanout {
+            address: config::FanoutAddress::Target {
+                id: id.clone(),
+                base: config::Base::Home,
+            },
+            only: Vec::new(),
+            exclude: Vec::new(),
+            commands: config::CommandsDir::Default,
+            copies: None,
+        };
+        let (wins, _) = resolve_fanout_entries(&[&fanout], repo, harnesses, env);
+        for w in wins {
+            candidate_keys.insert(window_key(&w));
+        }
+    }
+    for key in &plan_keys {
+        if !explicit_keys.contains(key) && !candidate_keys.contains(key) {
+            return Err("Plan document's windows do not match the declaration".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn resolve_fanout_entries(
+    fanout_entries: &[&config::Fanout],
+    repo: &Path,
+    harnesses: &config::Harnesses,
+    env: &config::HostEnv,
+) -> (Vec<Window>, Vec<Diagnostic>) {
+    let mut diagnostics = Vec::new();
+    let set = |names: &[String]| names.iter().cloned().collect::<BTreeSet<String>>();
+    let mut out: Vec<Window> = Vec::new();
+    let mut harness_error_reported = false;
     for entry in fanout_entries {
         let only = set(&entry.only);
         let exclude = set(&entry.exclude);
