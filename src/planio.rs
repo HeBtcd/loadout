@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -191,49 +191,12 @@ pub fn apply_plan(
             plan,
         });
     }
-    let (expected, mut expect_diags) =
-        engine::observe_declared_windows(&config, repo, &harnesses, env);
-    let dirs_of = |ws: &[engine::Window]| {
-        ws.iter()
-            .map(|w| {
-                let channels: BTreeMap<engine::DirChannel, engine::ChannelTarget> = w
-                    .channels
-                    .iter()
-                    .map(|(ch, target)| {
-                        (
-                            *ch,
-                            engine::ChannelTarget {
-                                dir: fs_ops::normalize(&target.dir),
-                                ext: target.ext.clone(),
-                            },
-                        )
-                    })
-                    .collect();
-                (
-                    w.dir.as_ref().map(|d| fs_ops::normalize(d)),
-                    channels,
-                    w.instructions
-                        .iter()
-                        .map(|d| fs_ops::normalize(d))
-                        .collect::<Vec<_>>(),
-                    w.kind.clone(),
-                    w.copies,
-                )
-            })
-            .collect::<BTreeSet<_>>()
-    };
-    if dirs_of(&windows) != dirs_of(&expected) {
-        let why = expect_diags
-            .iter()
-            .map(|d| format!("; {}", d.msg))
-            .collect::<String>();
-        return Err(io::Error::other(format!(
-            "Plan document's windows do not match the declaration{why}"
-        )));
-    }
+    engine::validate_plan_windows(&config, repo, &harnesses, env, &windows)
+        .map_err(io::Error::other)?;
     let state = load_state(repo)?;
-    let retired = retire(&expected, &state);
-    let all_windows = engine::append_retired_windows(expected.clone(), &retired, &mut expect_diags);
+    let retired = retire(&windows, &state);
+    let mut expect_diags = Vec::new();
+    let all_windows = engine::append_retired_windows(windows.clone(), &retired, &mut expect_diags);
     let mut allowed: BTreeMap<PathBuf, (engine::ReconcileKind, bool)> = BTreeMap::new();
     for w in &all_windows {
         let stale = !matches!(w.kind, engine::WindowKind::Declared { .. });
@@ -291,7 +254,7 @@ pub fn apply_plan(
         (false, true) => Outcome::Refused,
         (false, false) => {
             engine::apply(engine::check(repo, &plan, &config, &state.roots)?)?;
-            save_state(repo, &expected, &roots(repo, &config))?;
+            save_state(repo, &windows, &roots(repo, &config))?;
             Outcome::Applied
         }
     };

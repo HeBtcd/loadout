@@ -1949,3 +1949,49 @@ fn discovery_works_against_real_harnesses_fixture() {
     assert!(fix.gone("home/.cursor"));
     assert!(fix.gone("home/.config/opencode"));
 }
+
+#[test]
+fn apply_plan_stays_valid_when_host_discovery_changes() {
+    let fix = Fixture::new("apply-plan-discover-decoupled");
+    source_tree(&fix);
+    let bin_name = if cfg!(windows) {
+        "bin/acme-cli.exe"
+    } else {
+        "bin/acme-cli"
+    };
+    let zyx_bin = if cfg!(windows) {
+        "bin/zyx-cli.exe"
+    } else {
+        "bin/zyx-cli"
+    };
+    fix.write(bin_name, "");
+    acme_setup(
+        &fix,
+        json!({
+            "sources": {"v": {"path": "vendor", "select": ["*"]}},
+            "discover": true
+        }),
+    );
+
+    let d = plan_doc(&fix);
+    let plan_file = fix.write("plan.json", &d.to_string());
+
+    // Mutate host PATH between plan and apply-plan: remove acme-cli, add zyx-cli.
+    fs::remove_file(fix.path(bin_name)).unwrap();
+    fix.write(zyx_bin, "");
+
+    applied(&loadout(
+        &fix.repo(),
+        &["apply-plan", plan_file.to_str().unwrap()],
+    ));
+    assert!(is_link(&fix.path("home/.acme/skills/alpha")));
+    assert!(fix.gone("home/.zyx"));
+
+    // A plan targeting an un-whitelisted discovered harness must still be rejected.
+    fix.setup(json!({
+        "sources": {"v": {"path": "vendor", "select": ["*"]}},
+        "discover": ["zyx"]
+    }));
+    fix.write("repo/harnesses.json", &acme_map());
+    apply_rejection(&fix, &d, "do not match the declaration");
+}
