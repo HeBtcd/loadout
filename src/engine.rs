@@ -269,6 +269,14 @@ impl DirChannel {
             DirChannel::Agents => "agents",
         }
     }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            DirChannel::Commands => "Commands",
+            DirChannel::Rules => "Rules",
+            DirChannel::Agents => "Agents",
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -370,7 +378,7 @@ pub(crate) fn resolve_select(
                     });
                 }
             } else {
-                selection.unmatched.push(sel.raw());
+                selection.unmatched.push(sel.path().to_owned());
             }
             continue;
         }
@@ -385,7 +393,7 @@ pub(crate) fn resolve_select(
                     .any(|entry| copy_scope(*channel, entry) == Some(scope.as_str()))
             });
             if found.is_empty() && !carries_copies {
-                selection.unmatched.push(sel.raw());
+                selection.unmatched.push(sel.path().to_owned());
             } else {
                 selection.skill_dirs.extend(found);
                 if let Scopes::Only(scopes) = &mut selection.scopes {
@@ -398,39 +406,21 @@ pub(crate) fn resolve_select(
                 }
             }
         } else {
-            selection.unmatched.push(sel.raw());
+            selection.unmatched.push(sel.path().to_owned());
         }
     }
     Ok(selection)
 }
 
-pub(crate) fn command_scope(path: &str) -> Option<&str> {
+pub(crate) fn dir_channel_scope<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
     if !path.ends_with(".md") {
         return None;
     }
-    match path.find("/commands/") {
+    let inner = format!("/{dir}/");
+    let root = format!("{dir}/");
+    match path.find(&inner) {
         Some(i) => Some(&path[..i]),
-        None => path.starts_with("commands/").then_some(""),
-    }
-}
-
-pub(crate) fn rules_scope(path: &str) -> Option<&str> {
-    if !path.ends_with(".md") {
-        return None;
-    }
-    match path.find("/rules/") {
-        Some(i) => Some(&path[..i]),
-        None => path.starts_with("rules/").then_some(""),
-    }
-}
-
-pub(crate) fn agents_scope(path: &str) -> Option<&str> {
-    if !path.ends_with(".md") {
-        return None;
-    }
-    match path.find("/agents/") {
-        Some(i) => Some(&path[..i]),
-        None => path.starts_with("agents/").then_some(""),
+        None => path.starts_with(&root).then_some(""),
     }
 }
 
@@ -456,9 +446,9 @@ pub(crate) fn instructions_location(path: &str) -> Option<(&str, bool)> {
 
 pub(crate) fn copy_scope(channel: CopyChannel, path: &str) -> Option<&str> {
     match channel {
-        CopyChannel::Dir(DirChannel::Commands) => command_scope(path),
-        CopyChannel::Dir(DirChannel::Rules) => rules_scope(path),
-        CopyChannel::Dir(DirChannel::Agents) => agents_scope(path),
+        CopyChannel::Dir(DirChannel::Commands) => dir_channel_scope(path, "commands"),
+        CopyChannel::Dir(DirChannel::Rules) => dir_channel_scope(path, "rules"),
+        CopyChannel::Dir(DirChannel::Agents) => dir_channel_scope(path, "agents"),
         CopyChannel::Instructions => instructions_scope(path),
     }
 }
@@ -1671,8 +1661,6 @@ pub(crate) fn window_key(
     )
 }
 
-/// Validate `apply-plan` windows strictly against the declaration without touching
-/// live host discovery (`PATH` / `~/.claude.json`), keeping plan replay decoupled from host churn.
 pub fn validate_plan_windows(
     config: &Config,
     repo: &Path,
@@ -1763,6 +1751,17 @@ pub fn validate_plan_windows(
         }
     }
     Ok(())
+}
+
+fn dir_overlaps_windows(dir: &Path, windows: &[Window]) -> bool {
+    windows.iter().any(|w| {
+        w.dir
+            .as_ref()
+            .is_some_and(|other| fs_ops::path_eq(other, dir))
+            || w.managed_copy_dirs()
+                .iter()
+                .any(|other| fs_ops::path_eq(other, dir))
+    })
 }
 
 fn resolve_fanout_entries(
@@ -1967,15 +1966,7 @@ fn resolve_fanout_entries(
             continue;
         }
         if let Some(dir) = &window.dir {
-            let overlaps = out.iter().any(|w| {
-                w.dir
-                    .as_ref()
-                    .is_some_and(|other| fs_ops::path_eq(other, dir))
-                    || w.managed_copy_dirs()
-                        .iter()
-                        .any(|other| fs_ops::path_eq(other, dir))
-            });
-            if overlaps {
+            if dir_overlaps_windows(dir, &out) {
                 diagnostics.push(Diagnostic::fatal(format!(
                     "Two declarations target the same directory: {}",
                     dir.display()
@@ -1984,15 +1975,7 @@ fn resolve_fanout_entries(
             }
         }
         for dir in window.managed_copy_dirs() {
-            let overlaps = out.iter().any(|w| {
-                w.dir
-                    .as_ref()
-                    .is_some_and(|other| fs_ops::path_eq(other, &dir))
-                    || w.managed_copy_dirs()
-                        .iter()
-                        .any(|other| fs_ops::path_eq(other, &dir))
-            });
-            if overlaps {
+            if dir_overlaps_windows(&dir, &out) {
                 diagnostics.push(Diagnostic::fatal(format!(
                     "Two declarations target the same directory: {}",
                     dir.display()
@@ -2040,13 +2023,9 @@ fn resolve_fanout_entries(
                     || fs_ops::starts_with_dir(cdir, dir)
                     || fs_ops::starts_with_dir(dir, cdir)
                 {
-                    let label = match ch {
-                        DirChannel::Rules => "Rules",
-                        DirChannel::Agents => "Agents",
-                        DirChannel::Commands => "Commands",
-                    };
                     diagnostics.push(Diagnostic::fatal(format!(
-                        "{label} directory overlaps a declared window: {}",
+                        "{} directory overlaps a declared window: {}",
+                        ch.title(),
                         cdir.display()
                     )));
                     bad = true;

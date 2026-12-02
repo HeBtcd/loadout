@@ -1776,7 +1776,6 @@ fn same_name_command_and_rule_do_not_cross_satisfy() {
     let rule_path = fix.path("home/.claude/rules/review.md");
     assert_eq!(fs::read_to_string(&rule_path).unwrap(), "rule bytes\n");
 
-    // Overwrite rule with command bytes; must NOT look satisfied via commands map.
     fs::write(&rule_path, "command bytes\n").unwrap();
     applied(&loadout(&fix.repo(), &["apply"]));
     assert_eq!(fs::read_to_string(&rule_path).unwrap(), "rule bytes\n");
@@ -1843,7 +1842,6 @@ fn strict_schema_rejects_unknown_keys_and_path_base() {
         "base entry is only valid for target entries",
     );
 
-    // Corrupted harnesses.json must not break pure path-based declarations.
     fix.write("repo/harnesses.json", "{ not valid json");
     fix.setup(json!({
         "sources": {"v": {"path": "vendor", "select": ["*"]}},
@@ -1976,7 +1974,6 @@ fn apply_plan_stays_valid_when_host_discovery_changes() {
     let d = plan_doc(&fix);
     let plan_file = fix.write("plan.json", &d.to_string());
 
-    // Mutate host PATH between plan and apply-plan: remove acme-cli, add zyx-cli.
     fs::remove_file(fix.path(bin_name)).unwrap();
     fix.write(zyx_bin, "");
 
@@ -1987,7 +1984,6 @@ fn apply_plan_stays_valid_when_host_discovery_changes() {
     assert!(is_link(&fix.path("home/.acme/skills/alpha")));
     assert!(fix.gone("home/.zyx"));
 
-    // A plan targeting an un-whitelisted discovered harness must still be rejected.
     fix.setup(json!({
         "sources": {"v": {"path": "vendor", "select": ["*"]}},
         "discover": ["zyx"]

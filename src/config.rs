@@ -148,13 +148,6 @@ impl Select {
             Select::Path(path) => path,
         }
     }
-
-    pub fn raw(&self) -> String {
-        match self {
-            Select::All => "*".to_owned(),
-            Select::Path(path) => path.clone(),
-        }
-    }
 }
 
 fn parse_select(raws: Vec<String>, name: &str) -> io::Result<Vec<Select>> {
