@@ -1,0 +1,232 @@
+{
+  "version": 1,
+  "harnesses": {
+    "antigravity": {
+      "skills": ".gemini/config/skills",
+      "project": {
+        "skills": ".agents/skills"
+      }
+    },
+    "agents": {
+      "skills": ".agents/skills",
+      "commands": {
+        "dir": ".agents/commands",
+        "ext": ".md"
+      }
+    },
+    "amp": {
+      "skills": ".agents/skills",
+      "detect": {
+        "bins": ["amp"]
+      }
+    },
+    "claude": {
+      "skills": ".claude/skills",
+      "commands": {
+        "dir": ".claude/commands",
+        "ext": ".md"
+      },
+      "rules": {
+        "dir": ".claude/rules",
+        "ext": ".md"
+      },
+      "agents": {
+        "dir": ".claude/agents",
+        "ext": ".md"
+      },
+      "instructions": [
+        ".claude/CLAUDE.md"
+      ],
+      "detect": {
+        "paths": [".claude.json"],
+        "bins": ["claude"]
+      },
+      "project": {
+        "skills": ".claude/skills",
+        "rules": {
+          "dir": ".claude/rules",
+          "ext": ".md"
+        },
+        "agents": {
+          "dir": ".claude/agents",
+          "ext": ".md"
+        },
+        "instructions": [
+          "CLAUDE.md"
+        ]
+      }
+    },
+    "cline": {
+      "skills": ".agents/skills",
+      "rules": {
+        "dir": ".cline/rules",
+        "ext": ".md"
+      }
+    },
+    "codex": {
+      "skills": ".agents/skills",
+      "commands": {
+        "dir": ".agents/commands",
+        "ext": ".md"
+      },
+      "instructions": [
+        ".codex/AGENTS.md"
+      ],
+      "detect": {
+        "bins": ["codex"]
+      },
+      "project": {
+        "instructions": [
+          "AGENTS.md"
+        ]
+      }
+    },
+    "copilot": {
+      "skills": ".github/skills",
+      "rules": {
+        "dir": ".github/instructions",
+        "ext": ".instructions.md"
+      },
+      "instructions": [
+        ".github/copilot-instructions.md"
+      ],
+      "project": {
+        "rules": {
+          "dir": ".github/instructions",
+          "ext": ".instructions.md"
+        },
+        "instructions": [
+          ".github/copilot-instructions.md"
+        ]
+      }
+    },
+    "cursor": {
+      "skills": ".cursor/skills",
+      "commands": {
+        "dir": ".cursor/commands",
+        "ext": ".md"
+      },
+      "rules": {
+        "dir": ".cursor/rules",
+        "ext": ".mdc"
+      },
+      "detect": {
+        "bins": ["cursor"]
+      },
+      "project": {
+        "rules": {
+          "dir": ".cursor/rules",
+          "ext": ".mdc"
+        },
+        "instructions": [
+          "AGENTS.md"
+        ]
+      }
+    },
+    "devin": {
+      "skills": ".devin/skills",
+      "rules": {
+        "dir": ".devin/rules",
+        "ext": ".md"
+      },
+      "detect": {
+        "bins": ["devin"]
+      }
+    },
+    "gemini": {
+      "skills": ".agents/skills",
+      "instructions": [
+        ".gemini/GEMINI.md"
+      ],
+      "detect": {
+        "bins": ["gemini"]
+      },
+      "project": {
+        "instructions": [
+          "GEMINI.md"
+        ]
+      }
+    },
+    "github": {
+      "skills": ".github/skills"
+    },
+    "goose": {
+      "skills": ".agents/skills",
+      "detect": {
+        "bins": ["goose"]
+      }
+    },
+    "grok": {
+      "skills": ".grok/skills",
+      "rules": {
+        "dir": ".grok/rules",
+        "ext": ".md"
+      }
+    },
+    "junie": {
+      "skills": ".agents/skills",
+      "rules": {
+        "dir": ".junie/rules",
+        "ext": ".md"
+      }
+    },
+    "kiro": {
+      "skills": ".kiro/skills",
+      "rules": {
+        "dir": ".kiro/steering",
+        "ext": ".md"
+      },
+      "detect": {
+        "bins": ["kiro-cli"]
+      }
+    },
+    "opencode": {
+      "skills": ".config/opencode/skills",
+      "commands": {
+        "dir": ".config/opencode/commands",
+        "ext": ".md"
+      },
+      "agents": {
+        "dir": ".config/opencode/agents",
+        "ext": ".md"
+      },
+      "detect": {
+        "bins": ["opencode"]
+      },
+      "project": {
+        "skills": ".opencode/skills",
+        "commands": {
+          "dir": ".opencode/commands",
+          "ext": ".md"
+        },
+        "agents": {
+          "dir": ".opencode/agents",
+          "ext": ".md"
+        }
+      }
+    },
+    "warp": {
+      "skills": ".agents/skills"
+    },
+    "windsurf": {
+      "skills": ".windsurf/skills",
+      "commands": {
+        "dir": ".windsurf/workflows",
+        "ext": ".md"
+      },
+      "rules": {
+        "dir": ".windsurf/rules",
+        "ext": ".md"
+      },
+      "detect": {
+        "bins": ["windsurf"]
+      }
+    },
+    "zed": {
+      "skills": ".agents/skills",
+      "detect": {
+        "bins": ["zed"]
+      }
+    }
+  }
+}
