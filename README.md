@@ -1,28 +1,27 @@
 # loadout
 
-**loadout** is a cross-platform (Linux, macOS, Windows) Rust CLI synchronizer that declaratively installs agent skills, commands, rules, agents, and instructions from Git and local sources into coding harness directories.
+[English](README.md) / [简体中文](README.zh-CN.md)
 
-## Requirements
+Rust CLI that syncs skills, commands, rules, agents, and instructions from local folders or pinned Git revisions into each coding assistant's directory.
 
-- Rust / Cargo (`>= 1.82`, edition 2021); `git` on `PATH` for remote `url` sources. Windows uses directory junctions; Unix uses symlinks.
+* Pulls `sources` from local paths or Git URLs pinned to 40-char commits (`.sources/<owner>/<repo>`), reading skill names from `SKILL.md`
+* Fans out to explicit paths or named assistant layouts via `harnesses.json` ([`tests/fixtures/harnesses.json`](tests/fixtures/harnesses.json)) using copies, symlinks, or Windows junctions
+* Generates inspectable UTF-8 plans (`catalog`, `plan`, `apply-plan --dry-run`) and exits non-zero if a target hits an unmanaged file
+* Tracks ownership in `.agents-managed.json` and `.agents-state.json` so `observe` audits destinations and retired targets clean up safely
 
-## Subcommands
+## Getting Started
 
-All commands emit one JSON document on stdout (`0` success, `1` fatal/refusal/error, `2` bad args; no `--help` or `--json`). Common flags (`--repo`, `--decl <file|->`, `--home <dir>`, `--harnesses <file>`) go before or after the subcommand.
+Requires Rust 1.82+ (Linux, macOS, or Windows; `git` on `PATH` for remote sources). Save `preview.json` in a checkout:
 
-| Command | Action |
-|---|---|
-| `fetch` | Partial-clone and checkout pinned 40-hex Git sources into `.sources/<owner>/<repo>` |
-| `catalog` | List available `skills`, `commands`, `rules`, `agents`, `instructions`, and plugin manifests |
-| `plan` | Compute `{version, repo, windows, plan}` without writing |
-| `apply [--dry-run]` | Fetch, plan, validate, and reconcile links/copies |
-| `apply-plan <file\|-> [--dry-run]` | Revalidate a `plan` JSON offline against `setup.json` + live FS, then apply |
-| `observe` | Inspect live window entries, copy ledgers, and diagnostics |
-| `-V` / `--version` | Print `loadout <version>` |
+```json
+{"sources":{"bundled":{"path":"skills","select":["*"]}},"fanout":[{"path":"{repo}/preview/skills"}]}
+```
 
-## Files
+```sh
+cargo run --locked -- catalog --decl preview.json
+cargo run --locked -- plan --decl preview.json > plan.json
+cargo run --locked -- apply-plan plan.json --decl preview.json --dry-run
+cargo test --locked
+```
 
-- `setup.json`: `{sources, disabled, fanout, discover}`.
-- `harnesses.json` (or `--harnesses`): target layouts (`skills`, `commands`, `rules`, `agents`, `instructions`, `detect`, `project`).
-- `.agents-managed.json` / `.agents/root-managed.json` / `.agents-state.json`: ownership copy ledgers and retired-window state.
-- Skills: `skills/loadout/SKILL.md`, `skills/harness-map/SKILL.md`. Tests: `cargo test`.
+See [`src/main.rs`](src/main.rs), [`src/config.rs`](src/config.rs), [`tests/cli.rs`](tests/cli.rs), [`skills/loadout/SKILL.md`](skills/loadout/SKILL.md), and [`skills/harness-map/SKILL.md`](skills/harness-map/SKILL.md). [MIT](LICENSE).
