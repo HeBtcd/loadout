@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none" role="img" aria-label="loadout">
+  <defs>
+  <linearGradient id="bg" x1="0.85" y1="0.05" x2="0.12" y2="0.95">
+    <stop offset="0%" stop-color="#C6AAF7"/>
+    <stop offset="45%" stop-color="#9A78F7"/>
+    <stop offset="100%" stop-color="#7E5EEF"/>
+  </linearGradient>
+  <clipPath id="tile"><path d="M85.605,0L170.395,0C195.044,0 207.369,0 220.636,4.195C235.122,9.467 246.533,20.878 251.805,35.364C256,48.631 256,60.956 256,85.605L256,170.395C256,195.044 256,207.369 251.805,220.636C246.533,235.122 235.122,246.533 220.636,251.805C207.369,256 195.044,256 170.395,256L85.605,256C60.956,256 48.631,256 35.364,251.805C20.878,246.533 9.467,235.122 4.195,220.636C0,207.369 0,195.044 0,170.395L0,85.605C0,60.956 0,48.631 4.195,35.364C9.467,20.878 20.878,9.467 35.364,4.195C48.631,0 60.956,0 85.605,0Z"/></clipPath>
+  <mask id="m0"><rect width="256" height="256" fill="white"/><circle cx="71.34" cy="137.88" r="38.96" fill="black"/><circle cx="137.88" cy="71.34" r="38.96" fill="black"/><circle cx="119.63" cy="119.63" r="42.42" fill="black"/><circle cx="98.78" cy="174.79" r="44.67" fill="black"/><circle cx="174.79" cy="98.78" r="44.67" fill="black"/><circle cx="156.57" cy="156.57" r="48.59" fill="black"/></mask>
+  <mask id="m1"><rect width="256" height="256" fill="white"/><circle cx="137.88" cy="71.34" r="38.96" fill="black"/><circle cx="119.63" cy="119.63" r="42.42" fill="black"/><circle cx="98.78" cy="174.79" r="44.67" fill="black"/><circle cx="174.79" cy="98.78" r="44.67" fill="black"/><circle cx="156.57" cy="156.57" r="48.59" fill="black"/></mask>
+  <mask id="m2"><rect width="256" height="256" fill="white"/><circle cx="119.63" cy="119.63" r="42.42" fill="black"/><circle cx="98.78" cy="174.79" r="44.67" fill="black"/><circle cx="174.79" cy="98.78" r="44.67" fill="black"/><circle cx="156.57" cy="156.57" r="48.59" fill="black"/></mask>
+  <mask id="m3"><rect width="256" height="256" fill="white"/><circle cx="98.78" cy="174.79" r="44.67" fill="black"/><circle cx="174.79" cy="98.78" r="44.67" fill="black"/><circle cx="156.57" cy="156.57" r="48.59" fill="black"/></mask>
+  <mask id="m4"><rect width="256" height="256" fill="white"/><circle cx="174.79" cy="98.78" r="44.67" fill="black"/><circle cx="156.57" cy="156.57" r="48.59" fill="black"/></mask>
+  <mask id="m5"><rect width="256" height="256" fill="white"/><circle cx="156.57" cy="156.57" r="48.59" fill="black"/></mask>
+  </defs>
+  <path d="M85.605,0L170.395,0C195.044,0 207.369,0 220.636,4.195C235.122,9.467 246.533,20.878 251.805,35.364C256,48.631 256,60.956 256,85.605L256,170.395C256,195.044 256,207.369 251.805,220.636C246.533,235.122 235.122,246.533 220.636,251.805C207.369,256 195.044,256 170.395,256L85.605,256C60.956,256 48.631,256 35.364,251.805C20.878,246.533 9.467,235.122 4.195,220.636C0,207.369 0,195.044 0,170.395L0,85.605C0,60.956 0,48.631 4.195,35.364C9.467,20.878 20.878,9.467 35.364,4.195C48.631,0 60.956,0 85.605,0Z" fill="url(#bg)"/>
+  <g clip-path="url(#tile)">
+    <circle cx="91.36" cy="91.36" r="30.60" fill="#141416" mask="url(#m0)"/>
+    <circle cx="71.34" cy="137.88" r="32.39" fill="#141416" mask="url(#m1)"/>
+    <circle cx="137.88" cy="71.34" r="32.39" fill="#141416" mask="url(#m2)"/>
+    <circle cx="119.63" cy="119.63" r="35.42" fill="#141416" mask="url(#m3)"/>
+    <circle cx="98.78" cy="174.79" r="37.17" fill="#141416" mask="url(#m4)"/>
+    <circle cx="174.79" cy="98.78" r="37.17" fill="#141416" mask="url(#m5)"/>
+    <circle cx="156.57" cy="156.57" r="40.52" fill="#141416"/>
+  </g>
+</svg>
