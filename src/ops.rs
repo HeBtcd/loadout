@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use crate::config::{self, Config};
 use crate::engine::{self, Plan};
 use crate::fs_ops;
+use crate::tracking::{self, Pins, Resolve};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -16,6 +17,7 @@ pub enum Outcome {
 }
 
 pub struct Report {
+    pub pins: Pins,
     pub outcome: Outcome,
     pub plan: Plan,
 }
@@ -26,6 +28,28 @@ impl Report {
     }
 }
 
+pub struct Session {
+    pub config: Config,
+    pub declared: Vec<engine::Window>,
+    pub plan: Plan,
+    pub prior_roots: Vec<PathBuf>,
+    pub text: String,
+    pub pins: Pins,
+}
+
+impl Session {
+    pub fn install(&self, repo: &Path, decl: Option<&Path>) -> io::Result<()> {
+        let checked = engine::check(repo, &self.plan, &self.config, &self.prior_roots)?;
+        let pending = tracking::Pending::stage(repo, decl, &self.text, &self.pins)?;
+        engine::apply(checked)?;
+        save_state(repo, &self.declared, &roots(repo, &self.config))?;
+        if let Some(pending) = pending {
+            pending.commit()?;
+        }
+        Ok(())
+    }
+}
+
 pub fn run_session(
     repo: &Path,
     dry: bool,
@@ -33,17 +57,20 @@ pub fn run_session(
     harnesses_path: Option<&Path>,
     env: &config::HostEnv,
 ) -> io::Result<Report> {
-    let (config, declared, plan, prior_roots) = load(repo, decl, harnesses_path, env)?;
-    let outcome = match (dry, plan.has_fatal()) {
+    let session = load(repo, decl, harnesses_path, env)?;
+    let outcome = match (dry, session.plan.has_fatal()) {
         (true, _) => Outcome::Planned,
         (false, true) => Outcome::Refused,
         (false, false) => Outcome::Applied,
     };
     if outcome == Outcome::Applied {
-        engine::apply(engine::check(repo, &plan, &config, &prior_roots)?)?;
-        save_state(repo, &declared, &roots(repo, &config))?;
+        session.install(repo, decl)?;
     }
-    Ok(Report { outcome, plan })
+    Ok(Report {
+        outcome,
+        pins: session.pins,
+        plan: session.plan,
+    })
 }
 
 pub(crate) fn roots(repo: &Path, config: &Config) -> Vec<PathBuf> {
@@ -59,10 +86,11 @@ pub fn load(
     decl: Option<&Path>,
     harnesses_path: Option<&Path>,
     env: &config::HostEnv,
-) -> io::Result<(Config, Vec<engine::Window>, Plan, Vec<PathBuf>)> {
+) -> io::Result<Session> {
     let text = decl_text(repo, decl)?
         .ok_or_else(|| io::Error::other(format!("No setup.json in {}.", repo.display())))?;
-    let config = Config::parse(&text, repo)?;
+    let mut config = Config::parse(&text, repo)?;
+    let pins = tracking::resolve(repo, &mut config, Resolve::Latest)?;
     let harnesses = config::load_harnesses(repo, harnesses_path, config.needs_harnesses());
     let fetch_diagnostics = engine::fetch(&config)?;
     let (declared, mut declared_diags) =
@@ -83,7 +111,14 @@ pub fn load(
         engine::observe(repo, &config, all_windows, declared_diags, &state.roots)?,
     );
     plan.diagnostics.splice(0..0, fetch_diagnostics);
-    Ok((config, declared, plan, state.roots))
+    Ok(Session {
+        config,
+        declared,
+        plan,
+        prior_roots: state.roots,
+        text,
+        pins,
+    })
 }
 
 fn state_path(repo: &Path) -> PathBuf {
@@ -285,6 +320,7 @@ pub fn report_json(report: &Report) -> String {
             Outcome::Planned => "planned",
             Outcome::Refused => "refused",
         },
+        "tracked": report.pins,
         "changes": changes,
         "diagnostics": report.plan.diagnostics,
         "installed": if applied { report.plan.installs() } else { 0 },

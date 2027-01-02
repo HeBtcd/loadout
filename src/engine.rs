@@ -2244,7 +2244,12 @@ pub(crate) fn prepare_source(
     spec: &config::Source,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> io::Result<()> {
-    let config::Origin::Git { url, revision } = &spec.origin else {
+    let config::Origin::Git {
+        url,
+        revision,
+        track,
+    } = &spec.origin
+    else {
         return Ok(());
     };
     if fs_ops::is_reparse(&spec.path) {
@@ -2261,6 +2266,14 @@ pub(crate) fn prepare_source(
             )));
         }
         init_partial_clone(&spec.path, url)?;
+    }
+    if track.is_some()
+        && git::run(&spec.path, &["config", "--get", "remote.origin.url"])?.trim_end() != url
+    {
+        return Err(io::Error::other(format!(
+            "Cached origin differs for {}",
+            spec.name
+        )));
     }
     prepare_source_fetch(&spec.path, revision)?;
     if !git::lines(&spec.path, &["status", "--porcelain"])?.is_empty() {

@@ -8,7 +8,8 @@ use serde_json::{json, Value};
 use crate::config::{self, Config};
 use crate::engine::{self, Diagnostic, Level, Plan};
 use crate::fs_ops;
-use crate::ops::{self, decl_text, load_state, retire, roots, save_state, Outcome, Report};
+use crate::ops::{self, decl_text, load_state, retire, Outcome, Report, Session};
+use crate::tracking::{self, Pins, Resolve};
 
 pub struct Doc {
     pub text: String,
@@ -24,7 +25,8 @@ impl Doc {
 pub fn catalog(repo: &Path, decl: Option<&Path>) -> io::Result<Doc> {
     let text = decl_text(repo, decl)?
         .ok_or_else(|| io::Error::other(format!("No setup.json in {}.", repo.display())))?;
-    let config = Config::parse(&text, repo)?;
+    let mut config = Config::parse(&text, repo)?;
+    tracking::resolve(repo, &mut config, Resolve::Latest)?;
     let (scans, diagnostics) = engine::scan_sources(&config)?;
     let sources: Vec<Value> = config
         .sources
@@ -56,6 +58,11 @@ fn offerings(spec: &config::Source, scan: &engine::SourceScan) -> Value {
         },
         "url": match &spec.origin {
             config::Origin::Git { url, .. } => json!(url),
+            config::Origin::Local => Value::Null,
+        },
+        "track": match &spec.origin {
+            config::Origin::Git { track: Some(branch), .. } => json!(branch),
+            config::Origin::Git { .. } => json!(false),
             config::Origin::Local => Value::Null,
         },
         "revision": match &spec.origin {
@@ -109,12 +116,18 @@ pub fn plan_doc(
     harnesses_path: Option<&Path>,
     env: &config::HostEnv,
 ) -> io::Result<Doc> {
-    let (_, declared, plan, _) = ops::load(repo, decl, harnesses_path, env)?;
+    let Session {
+        declared,
+        plan,
+        pins,
+        ..
+    } = ops::load(repo, decl, harnesses_path, env)?;
     let fatal = plan.has_fatal();
     let text = serde_json::to_string(&json!({
         "version": 1,
         "repo": repo,
         "windows": declared,
+        "tracked": pins,
         "plan": plan,
     }))
     .map_err(io::Error::other)?;
@@ -182,12 +195,20 @@ pub fn apply_plan(
     }
     let text = decl_text(repo, decl)?
         .ok_or_else(|| io::Error::other(format!("No setup.json in {}.", repo.display())))?;
-    let config = Config::parse(&text, repo)?;
+    let mut config = Config::parse(&text, repo)?;
+    let planned: Pins = doc
+        .get("tracked")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    let pins = tracking::resolve(repo, &mut config, Resolve::Planned(&planned))?;
     let harnesses = config::load_harnesses(repo, harnesses_path, config.needs_harnesses());
     if let config::Harnesses::Error(msg) = &harnesses {
         plan.diagnostics.push(Diagnostic::fatal(msg.clone()));
         return Ok(Report {
             outcome: Outcome::Refused,
+            pins,
             plan,
         });
     }
@@ -246,25 +267,50 @@ pub fn apply_plan(
             }
         }
     }
-    let outcome = match (dry, plan.has_fatal()) {
+    if !pins.is_empty() && !plan.has_fatal() {
+        let current = engine::decide(
+            &config,
+            engine::observe(repo, &config, all_windows, expect_diags, &state.roots)?,
+        );
+        if current.has_fatal()
+            || serde_json::to_value(&current.reconciles)? != serde_json::to_value(&plan.reconciles)?
+        {
+            return Err(io::Error::other(
+                "Tracked install changed since planning. Run plan again.",
+            ));
+        }
+    }
+    let session = Session {
+        config,
+        declared: windows,
+        plan,
+        prior_roots: state.roots,
+        text,
+        pins,
+    };
+    let outcome = match (dry, session.plan.has_fatal()) {
         (true, _) => {
-            engine::check(repo, &plan, &config, &state.roots)?;
+            engine::check(repo, &session.plan, &session.config, &session.prior_roots)?;
             Outcome::Planned
         }
         (false, true) => Outcome::Refused,
         (false, false) => {
-            engine::apply(engine::check(repo, &plan, &config, &state.roots)?)?;
-            save_state(repo, &windows, &roots(repo, &config))?;
+            session.install(repo, decl)?;
             Outcome::Applied
         }
     };
-    Ok(Report { outcome, plan })
+    Ok(Report {
+        outcome,
+        pins: session.pins,
+        plan: session.plan,
+    })
 }
 
 pub fn fetch(repo: &Path, decl: Option<&Path>) -> io::Result<Vec<Diagnostic>> {
     let text = decl_text(repo, decl)?
         .ok_or_else(|| io::Error::other(format!("No setup.json in {}.", repo.display())))?;
-    let config = Config::parse(&text, repo)?;
+    let mut config = Config::parse(&text, repo)?;
+    tracking::resolve(repo, &mut config, Resolve::Latest)?;
     engine::fetch(&config)
 }
 
@@ -276,7 +322,8 @@ pub fn observe_json(
 ) -> io::Result<Doc> {
     let text = decl_text(repo, decl)?
         .ok_or_else(|| io::Error::other(format!("No setup.json in {}.", repo.display())))?;
-    let config = Config::parse(&text, repo)?;
+    let mut config = Config::parse(&text, repo)?;
+    tracking::resolve(repo, &mut config, Resolve::Installed)?;
     let harnesses = config::load_harnesses(repo, harnesses_path, config.needs_harnesses());
     let (declared, mut declared_diags) =
         engine::observe_declared_windows(&config, repo, &harnesses, env);

@@ -8,6 +8,7 @@ mod fs_ops;
 mod git;
 mod ops;
 mod planio;
+mod tracking;
 
 use engine::Level;
 

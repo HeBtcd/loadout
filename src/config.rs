@@ -115,7 +115,11 @@ pub enum Harnesses {
 
 #[derive(Clone)]
 pub enum Origin {
-    Git { url: String, revision: String },
+    Git {
+        url: String,
+        revision: String,
+        track: Option<String>,
+    },
     Local,
 }
 
@@ -684,7 +688,7 @@ fn parse_sources(value: Option<&Value>, repo: &Path) -> io::Result<Vec<Source>> 
         })?;
         check_keys(
             obj,
-            &["url", "revision", "path", "select"],
+            &["url", "revision", "track", "path", "select"],
             &format!("setup.json source {name}"),
         )?;
         let url = text_of(obj.get("url"));
@@ -697,7 +701,28 @@ fn parse_sources(value: Option<&Value>, repo: &Path) -> io::Result<Vec<Source>> 
         let (origin, path) = match (url, local) {
             (Some(url), None) => {
                 let revision = text_of(obj.get("revision")).unwrap_or_default();
-                if !is_commit_id(&revision) {
+                let track = match obj.get("track") {
+                    None => Some("main".to_owned()),
+                    Some(Value::Bool(false)) => None,
+                    Some(Value::String(branch))
+                        if !branch.is_empty()
+                            && !branch.starts_with('-')
+                            && !branch.contains('\0')
+                            && crate::git::try_run(
+                                repo,
+                                &["check-ref-format", &format!("refs/heads/{branch}")],
+                            )?
+                            .is_some() =>
+                    {
+                        Some(branch.clone())
+                    }
+                    _ => {
+                        return Err(io::Error::other(format!(
+                            "Expected a Git branch or false for track: {name}"
+                        )))
+                    }
+                };
+                if (track.is_none() || obj.contains_key("revision")) && !is_commit_id(&revision) {
                     return Err(io::Error::other(format!(
                         "Source revision must be a full 40 character commit id: {name}"
                     )));
@@ -709,7 +734,11 @@ fn parse_sources(value: Option<&Value>, repo: &Path) -> io::Result<Vec<Source>> 
                     )));
                 }
                 slugs.push(slug.clone());
-                let path = fs_ops::normalize(&repo.join(".sources").join(&slug));
+                let mut base = repo.join(".sources");
+                if track.is_some() {
+                    base.push(".tracked");
+                }
+                let path = fs_ops::normalize(&base.join(&slug));
                 if !fs_ops::starts_with_dir(&path, repo) {
                     return Err(io::Error::other(format!(
                         "Path leaves the checkout: {name}"
@@ -719,11 +748,17 @@ fn parse_sources(value: Option<&Value>, repo: &Path) -> io::Result<Vec<Source>> 
                     Origin::Git {
                         url,
                         revision: revision.to_lowercase(),
+                        track,
                     },
                     path,
                 )
             }
             (None, Some(raw)) => {
+                if obj.contains_key("track") {
+                    return Err(io::Error::other(format!(
+                        "track requires a Git url: {name}"
+                    )));
+                }
                 let path = fs_ops::normalize(&repo.join(&raw));
                 (Origin::Local, path)
             }

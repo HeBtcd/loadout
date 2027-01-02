@@ -368,8 +368,27 @@ fn source_specs_are_validated() {
     );
     decl_error(
         &fix,
-        json!({"sources": {"s": {"url": "file:///a/b"}}}),
+        json!({"sources": {"s": {"url": "file:///a/b", "track": false}}}),
         "full 40 character commit id",
+    );
+    for bad in [
+        json!(null),
+        json!(true),
+        json!(""),
+        json!("a..b"),
+        json!("main:other"),
+        json!("*"),
+    ] {
+        decl_error(
+            &fix,
+            json!({"sources":{"s":{"url":"file:///a/b","track":bad}}}),
+            "track",
+        );
+    }
+    decl_error(
+        &fix,
+        json!({"sources":{"s":{"path":"vendor","track":"main"}}}),
+        "track",
     );
     decl_error(
         &fix,
@@ -1122,7 +1141,7 @@ fn git_sources_are_materialized_and_installed() {
 
     let url = format!("file:///{}", up.to_string_lossy().replace('\\', "/"));
     fix.setup(json!({
-        "sources": {"g": {"url": url, "revision": sha, "select": ["*"]}},
+        "sources": {"g": {"url": url, "track": false, "revision": sha, "select": ["*"]}},
         "fanout": [{"target": "claude"}]
     }));
     let j = applied(&loadout(&fix.repo(), &["apply"]));
@@ -1132,6 +1151,217 @@ fn git_sources_are_materialized_and_installed() {
     assert_eq!(
         fs::read(fix.path("home/.claude/commands/g.md")).unwrap(),
         fs::read(fix.path("repo/.sources/upstream/repo/commands/g.md")).unwrap()
+    );
+}
+
+fn advance(fix: &Fixture, value: &str) -> String {
+    let up = fix.path("upstream/repo");
+    fix.write(
+        "upstream/repo/skills/gamma/SKILL.md",
+        &format!("---\nname: gamma\n---\n{value}\n"),
+    );
+    git(&up, &["add", "-A"]);
+    git(
+        &up,
+        &[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            value,
+        ],
+    );
+    git(&up, &["rev-parse", "HEAD"])
+}
+
+fn tracked_fixture(name: &str) -> (Fixture, Value, String) {
+    let fix = Fixture::new(name);
+    let up = fix.path("upstream/repo");
+    fs::create_dir_all(&up).unwrap();
+    git(&up, &["init", "-q", "-b", "main"]);
+    git(&up, &["config", "uploadpack.allowFilter", "true"]);
+    git(&up, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let sha = advance(&fix, "first");
+    let url = format!("file:///{}", up.to_string_lossy().replace('\\', "/"));
+    let setup = json!({
+        "sources":{"g":{"url":url,"select":["skills"]}},
+        "fanout":[{"target":"claude"}]
+    });
+    fix.setup(setup.clone());
+    (fix, setup, sha)
+}
+
+fn installed(fix: &Fixture) -> String {
+    fs::read_to_string(fix.path("home/.claude/skills/gamma/SKILL.md")).unwrap()
+}
+
+fn declaration(fix: &Fixture) -> Value {
+    serde_json::from_str(&fs::read_to_string(fix.path("repo/setup.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn tracking_main_updates_only_after_successful_install() {
+    let (fix, mut setup, first) = tracked_fixture("track-main");
+    let report = applied(&loadout(&fix.repo(), &["apply"]));
+    assert_eq!(report["tracked"]["g"]["revision"], first);
+    setup["sources"]["g"]["revision"] = json!(first);
+    assert_eq!(declaration(&fix), setup);
+    let second = advance(&fix, "second");
+    let catalog = doc(&loadout(&fix.repo(), &["catalog"]));
+    assert_eq!(catalog["sources"][0]["track"], "main");
+    assert_eq!(catalog["sources"][0]["revision"], second);
+    for args in [
+        &["fetch"][..],
+        &["apply", "--dry-run"],
+        &["plan"],
+        &["observe"],
+    ] {
+        let out = loadout(&fix.repo(), args);
+        assert_eq!(out.code, 0, "{args:?} {}", out.stderr);
+        assert_eq!(declaration(&fix), setup);
+        assert!(installed(&fix).contains("first"));
+    }
+    setup["sources"]["g"]["select"] = json!(["missing"]);
+    fix.setup(setup.clone());
+    refused(&loadout(&fix.repo(), &["apply"]));
+    assert_eq!(declaration(&fix), setup);
+    assert!(installed(&fix).contains("first"));
+    setup["sources"]["g"]["select"] = json!(["skills"]);
+    fix.setup(setup.clone());
+    applied(&loadout(&fix.repo(), &["apply"]));
+    setup["sources"]["g"]["revision"] = json!(second);
+    assert_eq!(declaration(&fix), setup);
+    assert!(installed(&fix).contains("second"));
+    assert_eq!(applied(&loadout(&fix.repo(), &["apply"]))["installed"], 0);
+}
+
+#[test]
+fn tracking_uses_the_requested_branch_and_never_falls_back() {
+    let (fix, mut setup, first) = tracked_fixture("track-other");
+    git(&fix.path("upstream/repo"), &["branch", "releases/stable"]);
+    let second = advance(&fix, "second");
+    setup["sources"]["g"]["track"] = json!("releases/stable");
+    setup["sources"]["g"]["revision"] = json!(second);
+    fix.setup(setup.clone());
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert_eq!(declaration(&fix)["sources"]["g"]["revision"], first);
+    assert!(installed(&fix).contains("first"));
+    setup["sources"]["g"]["track"] = json!("missing");
+    fix.setup(setup.clone());
+    let out = loadout(&fix.repo(), &["apply"]);
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains("missing"));
+    assert_eq!(declaration(&fix), setup);
+    setup["sources"]["g"]["track"] = json!(false);
+    setup["sources"]["g"]["revision"] = json!(first);
+    fix.setup(setup.clone());
+    applied(&loadout(&fix.repo(), &["apply"]));
+    assert_eq!(declaration(&fix), setup);
+    assert!(installed(&fix).contains("first"));
+}
+
+#[test]
+fn tracked_plans_install_reviewed_commit_offline_and_reject_stale_pins() {
+    let (fix, setup, first) = tracked_fixture("track-planned");
+    let plan = plan_doc(&fix);
+    assert_eq!(plan["tracked"]["g"]["revision"], first);
+    advance(&fix, "second");
+    let newer = plan_doc(&fix);
+    let mut forged = plan.clone();
+    forged["tracked"] = newer["tracked"].clone();
+    apply_rejection(&fix, &forged, "changed since planning");
+    fs::rename(fix.path("upstream"), fix.path("offline")).unwrap();
+    let out = loadout_stdin(
+        &fix.repo(),
+        &["apply-plan", "-", "--dry-run"],
+        Some(&plan.to_string()),
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(declaration(&fix), setup);
+    applied(&loadout_stdin(
+        &fix.repo(),
+        &["apply-plan", "-"],
+        Some(&plan.to_string()),
+    ));
+    assert_eq!(declaration(&fix)["sources"]["g"]["revision"], first);
+    assert!(installed(&fix).contains("first"));
+    apply_rejection(&fix, &newer, "stale plan pin");
+}
+
+#[test]
+fn tracking_updates_only_the_supplied_file_and_preserves_formatting() {
+    let (fix, setup, first) = tracked_fixture("track-decl");
+    let text = format!(
+        "\u{feff}{}\r\n",
+        serde_json::to_string_pretty(&setup)
+            .unwrap()
+            .replace('\n', "\r\n")
+    );
+    let path = fix.write("custom.json", &text);
+    applied(&loadout_stdin(
+        &fix.repo(),
+        &["apply", "--decl", "-"],
+        Some(&setup.to_string()),
+    ));
+    assert_eq!(declaration(&fix), setup);
+    applied(&loadout(
+        &fix.repo(),
+        &["apply", "--decl", path.to_str().unwrap()],
+    ));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        text.replace(
+            "\"select\"",
+            &format!("\"revision\": \"{first}\",\r\n      \"select\"")
+        )
+    );
+    assert_eq!(declaration(&fix), setup);
+    let second = advance(&fix, "second");
+    let before = fs::read_to_string(&path).unwrap();
+    applied(&loadout(
+        &fix.repo(),
+        &["apply", "--decl", path.to_str().unwrap()],
+    ));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        before.replace(&first, &second)
+    );
+}
+
+#[test]
+fn state_write_failure_does_not_publish_staged_pins() {
+    let (fix, mut setup, _) = tracked_fixture("track-state-failure");
+    setup["fanout"] = json!(["{repo}/.agents-state.json/skills"]);
+    fix.setup(setup.clone());
+    let out = loadout(&fix.repo(), &["apply"]);
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert!(
+        out.stderr.contains(".agents-state.json"),
+        "{} {}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(fix
+        .path("repo/.agents-state.json/skills/gamma/SKILL.md")
+        .exists());
+    assert_eq!(declaration(&fix), setup);
+    assert!(fix.gone("repo/setup.json.lock"));
+}
+
+#[test]
+fn tracking_respects_a_concurrent_writer() {
+    let (fix, setup, _) = tracked_fixture("track-failure");
+    fix.write("repo/setup.json.lock", "busy");
+    let out = loadout(&fix.repo(), &["apply"]);
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains("Cannot lock"));
+    assert_eq!(declaration(&fix), setup);
+    assert!(fix.gone("home/.claude/skills/gamma"));
+    assert_eq!(
+        fs::read_to_string(fix.path("repo/setup.json.lock")).unwrap(),
+        "busy"
     );
 }
 
